@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PyInstaller
+build/
+dist/
+*.spec
+
+# Pytest
+.pytest_cache/
+
+# Local data & runtime
+data/logs/
+data/history.db
+data/models/
+runtime/
+*.flag
+
+# Editor
+.vscode/
+.idea/

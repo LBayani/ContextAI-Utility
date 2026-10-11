@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ContextAI</title>
+  <link rel="stylesheet" href="style.css" />
+  <!-- Vendor: подгружаются локально -->
+  <script src="vendor/marked.min.js"></script>
+  <link rel="stylesheet" href="vendor/highlight.min.css" />
+  <script src="vendor/highlight.min.js"></script>
+</head>
+<body>
+
+<!-- ══ ЭКРАН УСТАНОВКИ ══════════════════════════════════════════════════════ -->
+<div id="setup-screen" class="hidden">
+  <div class="setup-inner">
+    <div class="setup-logo">
+      <span class="logo-icon">✦</span>
+      <span class="logo-text">ContextAI</span>
+    </div>
+    <p class="setup-subtitle">Первый запуск — настраиваем всё автоматически</p>
+    <div class="setup-steps" id="setup-steps"></div>
+    <div class="setup-progress">
+      <div class="setup-progress-bar" id="setup-progress-bar"></div>
+    </div>
+    <button id="setup-retry-btn" class="btn-retry hidden">Повторить</button>
+  </div>
+</div>
+
+<!-- ══ ГЛАВНОЕ ОКНО ══════════════════════════════════════════════════════════ -->
+<div id="main-screen" class="hidden">
+
+  <!-- Чипы контекста -->
+  <div id="context-chips" class="context-chips"></div>
+
+  <!-- Поле ввода -->
+  <div class="input-row" id="input-row">
+    <textarea
+      id="prompt-input"
+      class="prompt-input"
+      placeholder="Спроси что-нибудь…"
+      rows="1"
+      autofocus
+    ></textarea>
+    <button id="send-btn" class="send-btn" title="Отправить (Enter)">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+        <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/>
+      </svg>
+    </button>
+  </div>
+
+  <!-- Прогресс-полоса под полем ввода -->
+  <div id="progress-bar" class="progress-bar hidden"></div>
+
+  <!-- Быстрые команды -->
+  <div id="quick-commands" class="quick-commands"></div>
+
+  <!-- Ответ -->
+  <div id="response-area" class="response-area hidden">
+
+    <!-- Рассуждение (думаю) -->
+    <div id="think-block" class="think-block hidden">
+      <div class="think-header" id="think-header">
+        <span class="think-dot"></span>
+        <span id="think-label">Думаю…</span>
+        <button class="think-toggle" id="think-toggle">▾</button>
+      </div>
+      <div id="think-content" class="think-content"></div>
+    </div>
+
+    <!-- Текст ответа -->
+    <div id="response-text" class="response-text"></div>
+
+    <!-- Действия над ответом -->
+    <div class="response-actions" id="response-actions">
+      <button class="action-btn" id="copy-response-btn">Копировать</button>
+      <button class="action-btn" id="paste-response-btn">Вставить в окно</button>
+      <button class="action-btn" id="replace-response-btn">Заменить выделенное</button>
+      <button class="action-btn danger" id="stop-btn">Стоп</button>
+    </div>
+  </div>
+
+  <!-- Панель подтверждения (встроенная) -->
+  <div id="confirm-panel" class="confirm-panel hidden">
+    <div class="confirm-title">Подтверждение действия</div>
+    <pre id="confirm-message" class="confirm-message"></pre>
+    <div class="confirm-actions">
+      <button id="confirm-ok-btn" class="btn-confirm">Выполнить</button>
+      <button id="confirm-cancel-btn" class="btn-cancel">Отмена</button>
+    </div>
+  </div>
+
+  <!-- Нижняя строка -->
+  <div class="bottom-bar">
+    <span id="model-label" class="model-label">qwen3-vl:2b</span>
+    <span id="speed-label" class="speed-label"></span>
+    <div class="bottom-right">
+      <button id="think-toggle-btn" class="icon-btn" title="Глубокое рассуждение">🧠</button>
+      <button id="screenshot-btn" class="icon-btn" title="Видеть окно">👁</button>
+      <button id="settings-btn" class="icon-btn" title="Настройки (Ctrl+,)">⚙</button>
+      <button id="pin-btn" class="icon-btn" title="Закрепить">📌</button>
+    </div>
+  </div>
+
+</div><!-- /#main-screen -->
+
+<!-- ══ ПАНЕЛЬ НАСТРОЕК ══════════════════════════════════════════════════════ -->
+<div id="settings-panel" class="settings-panel hidden">
+  <div class="settings-header">
+    <span>Настройки</span>
+    <button id="settings-close-btn" class="icon-btn">✕</button>
+  </div>
+  <div class="settings-body" id="settings-body">
+    <!-- Наполняется из app.js -->
+  </div>
+</div>
+
+<!-- ══ ТОСТЫ ═════════════════════════════════════════════════════════════════ -->
+<div id="toast-container" class="toast-container"></div>
+
+<script src="app.js"></script>
+</body>
+</html>

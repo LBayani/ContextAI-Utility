@@ -1,0 +1,12 @@
+pywebview>=5
+pystray
+Pillow
+psutil
+pywin32
+httpx
+ollama
+pydantic>=2
+send2trash
+mcp
+pytest
+pyinstaller
