@@ -65,7 +65,7 @@ MUTEX_NAME = "Global\\ContextAI_SingleInstance"
 _mutex_handle = None
 
 
-def ensure_single_instance() -> bool:
+def ensure_single_instance(paths: list[str] | None = None) -> bool:
     """
     Создаём именованный мьютекс. Если уже существует — другой экземпляр запущен.
     Возвращает True если мы — первый экземпляр.
@@ -75,20 +75,24 @@ def ensure_single_instance() -> bool:
     _mutex_handle = kernel32.CreateMutexW(None, True, MUTEX_NAME)
     err = kernel32.GetLastError()
     if err == 183:  # ERROR_ALREADY_EXISTS
-        # Посылаем сигнал первому экземпляру показать окно
-        _signal_existing_instance()
+        # Посылаем сигнал первому экземпляру показать окно (с путями, если переданы)
+        _signal_existing_instance(paths)
         return False
     return True
 
 
-def _signal_existing_instance() -> None:
+def _signal_existing_instance(paths: list[str] | None = None) -> None:
     """Находим окно первого экземпляра и показываем его."""
-    # Простой способ: через именованный pipe или файл-флаг
     flag_file = cfg_module.DATA_DIR / "show_window.flag"
     try:
-        flag_file.touch()
+        flag_file.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"paths": paths or []}
+        flag_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     except Exception:
-        pass
+        try:
+            flag_file.touch()
+        except Exception:
+            pass
 
 
 def _watch_show_flag(app: "ContextAIApp") -> None:
@@ -97,11 +101,22 @@ def _watch_show_flag(app: "ContextAIApp") -> None:
     while True:
         try:
             if flag_file.exists():
+                paths = []
+                try:
+                    content = flag_file.read_text(encoding="utf-8").strip()
+                    if content:
+                        data = json.loads(content)
+                        paths = data.get("paths", [])
+                except Exception:
+                    pass
                 flag_file.unlink(missing_ok=True)
-                app.show_window()
+                if paths:
+                    app.show_with_paths(paths)
+                else:
+                    app.show_window()
         except Exception:
             pass
-        time.sleep(0.5)
+        time.sleep(0.3)
 
 
 # ─── Хоткей через RegisterHotKey ─────────────────────────────────────────────
@@ -430,6 +445,40 @@ class ContextAIApp:
                 self._center_y_top() - 210,
             )
             self._js("document.getElementById('prompt-input')?.focus()")
+
+    def show_with_paths(self, paths: list[str]) -> None:
+        """Показать окно с добавлением переданных файлов/папок в чипы контекста."""
+        self.show_window()
+        if not paths:
+            return
+
+        valid_paths = [str(Path(p).resolve()) for p in paths if Path(p).exists()]
+        if not valid_paths:
+            return
+
+        chip_id = str(time.time_ns())
+        count = len(valid_paths)
+        summary = Path(valid_paths[0]).name if count == 1 else f"{count} файла(ов)"
+        ctx_info = context_module.ContextInfo(
+            type="files",
+            summary=summary,
+            items=valid_paths,
+        )
+        self.context_chips[chip_id] = ctx_info
+        ctx_dict = {
+            "id": chip_id,
+            "type": "files",
+            "summary": summary,
+            "items": valid_paths,
+            "truncated": False,
+        }
+        js_ctx = json.dumps(ctx_dict, ensure_ascii=False)
+
+        def _push():
+            time.sleep(0.15)
+            self._js(f"window.onContext && window.onContext({js_ctx})")
+
+        threading.Thread(target=_push, daemon=True).start()
 
     def hide_window(self) -> None:
         if self.window:
@@ -847,6 +896,7 @@ def main() -> int:
     parser.add_argument("--hardware", action="store_true")
     parser.add_argument("--no-ui", action="store_true")
     parser.add_argument("--debug", action="store_true")
+    parser.add_argument("paths", nargs="*", help="Файлы или папки для контекста")
     args = parser.parse_args()
 
     setup_logging(args.debug)
@@ -877,7 +927,7 @@ def main() -> int:
         return 0
 
     # Полноценный запуск с UI
-    if not ensure_single_instance():
+    if not ensure_single_instance(args.paths):
         logger.info("Уже запущен — сигнализируем первому экземпляру")
         return 0
 
@@ -917,6 +967,12 @@ def main() -> int:
             if not has_model:
                 app.run_setup()
         threading.Thread(target=_bg_check, daemon=True).start()
+
+        if args.paths:
+            def _delayed_paths():
+                time.sleep(0.8)
+                app.show_with_paths(args.paths)
+            threading.Thread(target=_delayed_paths, daemon=True).start()
 
     # Запуск pywebview (блокирующий вызов)
     webview.start(debug=args.debug)
