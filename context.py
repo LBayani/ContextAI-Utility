@@ -28,6 +28,41 @@ class ContextInfo:
 
 # ─── Константы ────────────────────────────────────────────────────────────────
 
+def init_dpi_awareness() -> bool:
+    """
+    Включаем Per-Monitor DPI awareness для процесса Windows.
+    Необходимо для корректного захвата скриншотов через ImageGrab и четкого UI.
+    """
+    try:
+        import ctypes
+        # Windows 10 1703+: Per-Monitor V2 (-4)
+        res = ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        if res:
+            return True
+    except Exception:
+        pass
+
+    try:
+        import ctypes
+        # Windows 8.1+: PROCESS_PER_MONITOR_DPI_AWARE (2)
+        res = ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        if res == 0:
+            return True
+    except Exception:
+        pass
+
+    try:
+        import ctypes
+        res = ctypes.windll.user32.SetProcessDPIAware()
+        return bool(res)
+    except Exception:
+        pass
+
+    return False
+
+
+init_dpi_awareness()
+
 TERMINAL_PROCESSES = {
     "cmd.exe", "powershell.exe", "pwsh.exe",
     "windowsterminal.exe", "conhost.exe",
@@ -134,11 +169,20 @@ def _get_clipboard_text_after_copy(hotkey_scan: str = "^c") -> Optional[str]:
     """
     try:
         import win32clipboard
-        import win32con
         import ctypes
 
         user32 = ctypes.windll.user32
-        # Ctrl+C
+
+        # 1. Очищаем буфер перед эмуляцией, чтобы избежать утечки старых данных
+        try:
+            win32clipboard.OpenClipboard()
+            win32clipboard.EmptyClipboard()
+        finally:
+            win32clipboard.CloseClipboard()
+
+        seq_empty = _get_clipboard_seq()
+
+        # 2. Эмулируем Ctrl+C
         KEYEVENTF_KEYUP = 0x0002
         VK_CONTROL = 0x11
         VK_C = 0x43
@@ -148,17 +192,22 @@ def _get_clipboard_text_after_copy(hotkey_scan: str = "^c") -> Optional[str]:
         user32.keybd_event(VK_C, 0, KEYEVENTF_KEYUP, 0)
         user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
 
-        time.sleep(0.08)  # Ждём обновления буфера
+        # 3. Ждём обновления буфера (до 150 мс с контролем sequence number)
+        for _ in range(15):
+            time.sleep(0.01)
+            if _get_clipboard_seq() != seq_empty:
+                break
 
-        seq_before = _get_clipboard_seq()
-        time.sleep(0.05)
-        seq_after = _get_clipboard_seq()
+        # 4. Если номер не изменился — приложение ничего не скопировало (ничего не выделено)
+        if _get_clipboard_seq() == seq_empty:
+            return None
 
         win32clipboard.OpenClipboard()
         try:
             CF_UNICODETEXT = 13
             if win32clipboard.IsClipboardFormatAvailable(CF_UNICODETEXT):
-                return win32clipboard.GetClipboardData(CF_UNICODETEXT)
+                data = win32clipboard.GetClipboardData(CF_UNICODETEXT)
+                return data if data else None
         finally:
             win32clipboard.CloseClipboard()
     except Exception as exc:
@@ -169,8 +218,21 @@ def _get_clipboard_text_after_copy(hotkey_scan: str = "^c") -> Optional[str]:
 def _get_clipboard_insert(use_insert: bool = False) -> Optional[str]:
     """Ctrl+Insert для терминалов (не прерывает процессы)."""
     try:
+        import win32clipboard
         import ctypes
+
         user32 = ctypes.windll.user32
+
+        # 1. Очищаем буфер перед эмуляцией
+        try:
+            win32clipboard.OpenClipboard()
+            win32clipboard.EmptyClipboard()
+        finally:
+            win32clipboard.CloseClipboard()
+
+        seq_empty = _get_clipboard_seq()
+
+        # 2. Эмулируем Ctrl+Insert
         KEYEVENTF_KEYUP = 0x0002
         VK_CONTROL = 0x11
         VK_INSERT = 0x2D
@@ -180,14 +242,22 @@ def _get_clipboard_insert(use_insert: bool = False) -> Optional[str]:
         user32.keybd_event(VK_INSERT, 0, KEYEVENTF_KEYUP, 0)
         user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
 
-        time.sleep(0.08)
+        # 3. Ждём обновления буфера
+        for _ in range(15):
+            time.sleep(0.01)
+            if _get_clipboard_seq() != seq_empty:
+                break
 
-        import win32clipboard
+        # 4. Проверяем, обновился ли буфер
+        if _get_clipboard_seq() == seq_empty:
+            return None
+
         win32clipboard.OpenClipboard()
         try:
             CF_UNICODETEXT = 13
             if win32clipboard.IsClipboardFormatAvailable(CF_UNICODETEXT):
-                return win32clipboard.GetClipboardData(CF_UNICODETEXT)
+                data = win32clipboard.GetClipboardData(CF_UNICODETEXT)
+                return data if data else None
         finally:
             win32clipboard.CloseClipboard()
     except Exception as exc:
@@ -242,10 +312,11 @@ def _get_explorer_current_folder(hwnd: int) -> Optional[str]:
 
 def _take_window_screenshot(hwnd: int, max_side: int = 1280) -> Optional[str]:
     """
-    Захватываем скриншот окна через PrintWindow.
+    Захватываем скриншот окна через ImageGrab с учетом DPI.
     Возвращает base64-строку PNG.
     """
     try:
+        init_dpi_awareness()
         import ctypes
         import base64
         import io
@@ -256,6 +327,8 @@ def _take_window_screenshot(hwnd: int, max_side: int = 1280) -> Optional[str]:
         rect = ctypes.wintypes.RECT()
         user32.GetWindowRect(hwnd, ctypes.byref(rect))
         left, top, right, bottom = rect.left, rect.top, rect.right, rect.bottom
+        if right <= left or bottom <= top:
+            return None
 
         img = ImageGrab.grab(bbox=(left, top, right, bottom))
 
@@ -413,6 +486,41 @@ def context_to_prompt_block(ctx: ContextInfo) -> str:
     if ctx.type == "files":
         lines.append("Файлы/пути:")
         for item in ctx.items:
+            item_str = str(item)
+            try:
+                p = Path(item_str)
+                if p.is_dir():
+                    lines.append(f"  [Папка] {item_str}")
+                    try:
+                        entries = sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.casefold()))
+                        total_entries = len(entries)
+                        preview_limit = 40
+                        preview = entries[:preview_limit]
+                        lines.append(f"  Содержимое ({total_entries} эл.):")
+                        for e in preview:
+                            kind = "[папка]" if e.is_dir() else "[файл]"
+                            size_str = ""
+                            if e.is_file():
+                                try:
+                                    s = e.stat().st_size
+                                    if s < 1024:
+                                        size_str = f" ({s} B)"
+                                    elif s < 1024 * 1024:
+                                        size_str = f" ({s / 1024:.1f} KB)"
+                                    else:
+                                        size_str = f" ({s / (1024 * 1024):.1f} MB)"
+                                except OSError:
+                                    pass
+                            lines.append(f"    - {kind} {e.name}{size_str}")
+                        if total_entries > preview_limit:
+                            lines.append(f"    ... и ещё {total_entries - preview_limit} эл. (используй list_dir для полного списка)")
+                        if not entries:
+                            lines.append("    (папка пуста)")
+                    except Exception as exc:
+                        lines.append(f"    (не удалось прочитать содержимое: {exc})")
+                    continue
+            except Exception:
+                pass
             lines.append(f"  {item}")
         if ctx.truncated:
             lines.append("  [список обрезан]")

@@ -33,6 +33,9 @@ class GPUInfo:
     gpu_type: str = "none"          # nvidia / amd / intel / none
     is_discrete: bool = False
 
+    def to_dict(self) -> dict:
+        return asdict(self)
+
 
 @dataclass
 class HardwareInfo:
@@ -42,6 +45,9 @@ class HardwareInfo:
     logical_cores: int = 1
     gpu: GPUInfo = field(default_factory=GPUInfo)
     on_battery: bool = False
+
+    def to_dict(self) -> dict:
+        return asdict(self)
 
 
 @dataclass
@@ -84,18 +90,54 @@ def _detect_nvidia_smi() -> Optional[GPUInfo]:
 
 
 def _detect_wmi_gpu() -> Optional[GPUInfo]:
-    """Fallback через WMI для AMD/Intel (и NVIDIA без nvidia-smi)."""
+    """Fallback через WMI (COM / CIM) для AMD/Intel (и NVIDIA без nvidia-smi)."""
+    controllers_data = []
+
+    # 1. Попытка через win32com.client (входит в pywin32)
     try:
-        import wmi  # type: ignore  # из pywin32
-        w = wmi.WMI()
-        controllers = w.Win32_VideoController()
-        if not controllers:
-            return None
-        ctrl = controllers[0]
-        name: str = ctrl.Name or "Unknown"
+        import win32com.client
+        wmi_obj = win32com.client.GetObject(r"winmgmts:\\.\root\cimv2")
+        records = wmi_obj.ExecQuery("SELECT Name, AdapterRAM, DriverVersion FROM Win32_VideoController")
+        for rec in records:
+            controllers_data.append({
+                "Name": getattr(rec, "Name", "") or "",
+                "AdapterRAM": getattr(rec, "AdapterRAM", 0) or 0,
+                "DriverVersion": getattr(rec, "DriverVersion", "") or "",
+            })
+    except Exception as exc:
+        logger.debug("win32com WMI query failed: %s", exc)
+
+    # 2. Если COM не сработал — fallback через PowerShell CIM
+    if not controllers_data:
+        try:
+            cmd = [
+                "powershell", "-NoProfile", "-Command",
+                "Get-CimInstance Win32_VideoController | Select-Object Name, AdapterRAM, DriverVersion | ConvertTo-Json -Compress"
+            ]
+            raw = subprocess.check_output(cmd, timeout=5, stderr=subprocess.DEVNULL).decode(errors="replace").strip()
+            if raw:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    controllers_data = [parsed]
+                elif isinstance(parsed, list):
+                    controllers_data = parsed
+        except Exception as exc:
+            logger.debug("PowerShell CIM query failed: %s", exc)
+
+    if not controllers_data:
+        return None
+
+    best_gpu: Optional[GPUInfo] = None
+    vram_from_reg = _read_vram_registry()
+
+    for item in controllers_data:
+        name = str(item.get("Name") or "Unknown").strip()
         name_lower = name.lower()
 
-        # Определяем тип
+        # Игнорируем виртуальные и базовые адаптеры
+        if any(skip in name_lower for skip in ("microsoft basic", "remote display", "virtual", "rdp")):
+            continue
+
         if "nvidia" in name_lower:
             gpu_type = "nvidia"
         elif "amd" in name_lower or "radeon" in name_lower:
@@ -105,23 +147,33 @@ def _detect_wmi_gpu() -> Optional[GPUInfo]:
         else:
             gpu_type = "none"
 
-        # AdapterRAM обрезается на 4 ГБ → берём из реестра
-        vram_bytes = _read_vram_registry()
+        vram_bytes = vram_from_reg
         if not vram_bytes:
-            vram_bytes = (ctrl.AdapterRAM or 0)
+            try:
+                adapter_ram = int(item.get("AdapterRAM") or 0)
+                if adapter_ram > 0:
+                    vram_bytes = adapter_ram
+            except (ValueError, TypeError):
+                vram_bytes = 0
 
         is_discrete = gpu_type in ("nvidia", "amd")
-        return GPUInfo(
+        candidate = GPUInfo(
             name=name,
-            vram_total_mb=vram_bytes // (1024 * 1024),
+            vram_total_mb=max(0, vram_bytes // (1024 * 1024)),
             vram_free_mb=0,
-            driver_version=ctrl.DriverVersion or "",
+            driver_version=str(item.get("DriverVersion") or ""),
             gpu_type=gpu_type,
             is_discrete=is_discrete,
         )
-    except Exception as exc:
-        logger.debug("WMI GPU detect failed: %s", exc)
-    return None
+
+        if best_gpu is None:
+            best_gpu = candidate
+        elif candidate.is_discrete and not best_gpu.is_discrete:
+            best_gpu = candidate
+        elif candidate.vram_total_mb > best_gpu.vram_total_mb:
+            best_gpu = candidate
+
+    return best_gpu
 
 
 def _read_vram_registry() -> int:
@@ -136,13 +188,36 @@ def _read_vram_registry() -> int:
                     i += 1
                     if not sub_name.isdigit():
                         continue
-                    with winreg.OpenKey(base, sub_name + r"\HardwareInformation") as hk:
-                        try:
-                            val, _ = winreg.QueryValueEx(hk, "qwMemorySize")
-                            if val and int(val) > 0:
-                                return int(val)
-                        except FileNotFoundError:
-                            pass
+
+                    # 1. Значения непосредственно в ключе адаптера (0000, 0001 и т.д.)
+                    try:
+                        with winreg.OpenKey(base, sub_name) as k:
+                            for val_name in (
+                                "HardwareInformation.qwMemorySize",
+                                "HardwareInformation.MemorySize",
+                                "qwMemorySize",
+                            ):
+                                try:
+                                    val, _ = winreg.QueryValueEx(k, val_name)
+                                    if val and int(val) > 0:
+                                        return int(val)
+                                except FileNotFoundError:
+                                    pass
+                    except OSError:
+                        pass
+
+                    # 2. Подраздел HardwareInformation (для части драйверов)
+                    try:
+                        with winreg.OpenKey(base, sub_name + r"\HardwareInformation") as hk:
+                            for val_name in ("qwMemorySize", "MemorySize"):
+                                try:
+                                    val, _ = winreg.QueryValueEx(hk, val_name)
+                                    if val and int(val) > 0:
+                                        return int(val)
+                                except FileNotFoundError:
+                                    pass
+                    except OSError:
+                        pass
                 except OSError:
                     break
     except Exception as exc:

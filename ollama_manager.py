@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import zipfile
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -277,38 +278,79 @@ def pull_model(
     model: str,
     port: int = 11434,
     progress_callback: Callable[[str, float], None] | None = None,
+    max_retries: int = 3,
 ) -> bool:
     """
-    POST /api/pull со стримом. Прогресс передаётся через callback.
-    Ollama сама докачивает прерванную загрузку.
+    POST /api/pull со стримом. Прогресс передаётся через callback с троттлингом.
+    Ollama сама докачивает прерванную загрузку благодаря послойному кэшу blob'ов.
     """
-    try:
-        with httpx.stream(
-            "POST",
-            f"http://127.0.0.1:{port}/api/pull",
-            json={"name": model, "stream": True},
-            timeout=3600,
-        ) as resp:
-            resp.raise_for_status()
-            for line in resp.iter_lines():
-                if not line:
-                    continue
-                try:
-                    data = json.loads(line)
-                except Exception:
-                    continue
-                status = data.get("status", "")
-                completed = data.get("completed", 0)
-                total = data.get("total", 0)
-                frac = (completed / total) if total > 0 else 0.0
+    last_report_time = 0.0
+    last_pct = -1
+
+    for attempt in range(max_retries):
+        try:
+            with httpx.stream(
+                "POST",
+                f"http://127.0.0.1:{port}/api/pull",
+                json={"name": model, "stream": True},
+                timeout=3600,
+            ) as resp:
+                resp.raise_for_status()
+                for line in resp.iter_lines():
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                    except Exception:
+                        continue
+                    status = data.get("status", "")
+                    completed = data.get("completed", 0)
+                    total = data.get("total", 0)
+                    frac = (completed / total) if total > 0 else 0.0
+
+                    if total > 0:
+                        pct = int(frac * 100)
+                        c_mb = completed / (1024 * 1024)
+                        t_mb = total / (1024 * 1024)
+                        display_status = f"{status} {pct}% ({c_mb:.0f}/{t_mb:.0f} МБ)"
+                    else:
+                        pct = 0
+                        display_status = status
+
+                    now = time.monotonic()
+                    if (
+                        now - last_report_time >= 0.15
+                        or pct != last_pct
+                        or status in ("success", "verifying sha256 digest", "writing manifest")
+                    ):
+                        last_report_time = now
+                        last_pct = pct
+                        if progress_callback:
+                            progress_callback(display_status, frac)
+
+                    if status == "success":
+                        return True
+            return True
+        except (httpx.RequestError, httpx.HTTPStatusError, ConnectionError, OSError) as exc:
+            logger.warning(
+                "Ошибка загрузки модели %s (попытка %d/%d): %s",
+                model, attempt + 1, max_retries, exc
+            )
+            if attempt + 1 < max_retries:
                 if progress_callback:
-                    progress_callback(status, frac)
-                if status == "success":
-                    return True
-    except Exception as exc:
-        logger.error("Ошибка загрузки модели %s: %s", model, exc)
-        return False
-    return True
+                    progress_callback(
+                        f"Потеря связи, докачка (попытка {attempt + 2}/{max_retries})…",
+                        0.0,
+                    )
+                time.sleep(2.5)
+            else:
+                logger.error("Не удалось загрузить модель %s после %d попыток: %s", model, max_retries, exc)
+                return False
+        except Exception as exc:
+            logger.error("Критическая ошибка загрузки модели %s: %s", model, exc)
+            return False
+
+    return False
 
 
 def get_capabilities(model: str, port: int = 11434) -> dict:
@@ -322,14 +364,22 @@ def get_capabilities(model: str, port: int = 11434) -> dict:
         resp.raise_for_status()
         data = resp.json()
         caps_raw = data.get("capabilities", [])
+        thinking = data.get("thinking") if isinstance(data.get("thinking"), dict) else {}
+        thinking_values = thinking.get("values") if isinstance(thinking.get("values"), list) else None
+        supports_thinking = "thinking" in caps_raw
+        if thinking_values is not None:
+            supports_thinking = bool(thinking_values) and thinking_values != [False]
         return {
+            "available": True,
             "vision": "vision" in caps_raw,
             "tools": "tools" in caps_raw,
-            "thinking": "thinking" in caps_raw,
+            "thinking": supports_thinking,
+            "thinking_values": thinking_values,
+            "thinking_default": thinking.get("default"),
         }
     except Exception as exc:
         logger.warning("Не удалось получить capabilities: %s", exc)
-        return {"vision": False, "tools": False, "thinking": False}
+        return {"available": False, "vision": False, "tools": False, "thinking": False}
 
 
 def import_gguf(gguf_path: str, model_name: str, port: int = 11434) -> bool:
@@ -370,20 +420,30 @@ class SetupState:
     """Состояние установки для передачи прогресса в UI."""
     def __init__(self):
         self.steps = [
-            {"id": "server", "label": "Проверка Ollama", "status": "pending"},
-            {"id": "model", "label": "Загрузка модели", "status": "pending"},
-            {"id": "capabilities", "label": "Определение возможностей", "status": "pending"},
-            {"id": "hardware", "label": "Настройка под железо", "status": "pending"},
+            {"id": "server", "label": "Проверка Ollama", "status": "pending", "progress": 0.0},
+            {"id": "model", "label": "Загрузка модели", "status": "pending", "progress": 0.0},
+            {"id": "capabilities", "label": "Определение возможностей", "status": "pending", "progress": 0.0},
+            {"id": "hardware", "label": "Настройка под железо", "status": "pending", "progress": 0.0},
         ]
         self.error: Optional[str] = None
         self.done = False
 
-    def set_step(self, step_id: str, status: str, label: str | None = None):
+    def set_step(
+        self,
+        step_id: str,
+        status: str,
+        label: str | None = None,
+        progress: float | None = None,
+    ):
         for s in self.steps:
             if s["id"] == step_id:
                 s["status"] = status
                 if label:
                     s["label"] = label
+                if progress is not None:
+                    s["progress"] = progress
+                elif status == "done":
+                    s["progress"] = 1.0
 
 
 def run_setup(
@@ -481,11 +541,11 @@ def run_setup(
     progress()
 
     if not model_exists(model, port):
-        state.set_step("model", "running", f"Загрузка {model}…")
+        state.set_step("model", "running", f"Загрузка {model}…", progress=0.0)
         progress()
 
         def on_pull_progress(status: str, frac: float):
-            state.set_step("model", "running", status)
+            state.set_step("model", "running", status, progress=frac)
             progress()
 
         ok = pull_model(model, port, on_pull_progress)
@@ -498,7 +558,7 @@ def run_setup(
                 on_error(err)
             return False
 
-    state.set_step("model", "done", f"Модель {model} готова")
+    state.set_step("model", "done", f"Модель {model} готова", progress=1.0)
     progress()
 
     # ── Шаг 3: capabilities ───────────────────────────────────────────────
@@ -526,9 +586,25 @@ def run_setup(
         not app_cfg.get("profile") or old_fp != fp
     ):
         profile = choose_profile(hw)
-        app_cfg["profile"] = profile.to_dict()
-        app_cfg["num_ctx"] = profile.num_ctx
-        hw_data = {k: v for k, v in hw.__dict__.items()} if hasattr(hw, "__dict__") else {}
+        profile_data = profile.to_dict()
+        mode = app_cfg.get("hardware_mode", "auto")
+        if mode == "eco":
+            profile_data["num_ctx"] = min(int(profile_data.get("num_ctx", 4096)), 4096)
+            profile_data["keep_alive"] = "2m" if hw.on_battery else "5m"
+        elif mode == "max":
+            profile_data["num_ctx"] = min(int(profile_data.get("num_ctx", 4096)), 4096) if hw.on_battery else 32768
+            profile_data["keep_alive"] = "2m" if hw.on_battery else "60m"
+        app_cfg["profile"] = profile_data
+        app_cfg["num_ctx"] = profile_data.get("num_ctx", profile.num_ctx)
+        app_cfg["keep_alive"] = profile_data.get("keep_alive", profile.keep_alive)
+        if hasattr(hw, "to_dict"):
+            hw_data = hw.to_dict()
+        elif is_dataclass(hw):
+            hw_data = asdict(hw)
+        elif hasattr(hw, "__dict__"):
+            hw_data = {k: (v.to_dict() if hasattr(v, "to_dict") else v) for k, v in hw.__dict__.items()}
+        else:
+            hw_data = {}
         app_cfg["hardware"] = {"fingerprint": fp, **hw_data}
 
     state.set_step("hardware", "done", "Готово")

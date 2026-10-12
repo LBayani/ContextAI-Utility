@@ -4,19 +4,95 @@ app.py — вход: single-instance, трей, хоткей, окно, JS-мо�
 from __future__ import annotations
 
 import argparse
+import base64
+import copy
 import ctypes
+import io
 import json
 import logging
 import os
+import subprocess
 import sys
 import threading
 import time
 import queue
+import winreg
 from pathlib import Path
 from typing import Any, Optional
 
-import psutil
-import webview  # pywebview
+# ─── Ранняя инициализация логирования ДО внешних импортов ────────────────────
+_LOG_DIR = Path(__file__).resolve().parent / "data" / "logs"
+try:
+    _LOG_DIR.mkdir(parents=True, exist_ok=True)
+    from logging.handlers import RotatingFileHandler
+    _early_fh = RotatingFileHandler(
+        _LOG_DIR / "app.log",
+        maxBytes=1024 * 1024,
+        backupCount=5,
+        encoding="utf-8",
+    )
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=[_early_fh],
+    )
+except Exception:
+    pass
+
+logger = logging.getLogger("ContextAI")
+
+
+def _encode_image_for_ollama(path: str, max_side: int = 1280) -> str:
+    """Преобразовать выбранное изображение в компактный base64 JPEG для Ollama."""
+    from PIL import Image, ImageOps
+
+    source = Path(path)
+    if source.stat().st_size > 64 * 1024 * 1024:
+        raise ValueError("Размер изображения превышает 64 МБ")
+    max_side = max(256, min(int(max_side), 4096))
+    with Image.open(source) as opened:
+        if opened.width * opened.height > 80_000_000:
+            raise ValueError("Разрешение изображения превышает 80 мегапикселей")
+        image = ImageOps.exif_transpose(opened)
+        image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        if image.mode in ("RGBA", "LA") or "transparency" in image.info:
+            rgba = image.convert("RGBA")
+            background = Image.new("RGB", rgba.size, "white")
+            background.paste(rgba, mask=rgba.getchannel("A"))
+            image = background
+        else:
+            image = image.convert("RGB")
+        buffer = io.BytesIO()
+        image.save(buffer, format="JPEG", quality=88, optimize=True)
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+import env_check
+
+if "--doctor" in sys.argv:
+    sys.exit(env_check.run_doctor())
+
+# Защищенный импорт внешних зависимостей
+try:
+    import psutil
+    import webview  # pywebview
+    import pystray
+    from PIL import Image, ImageDraw
+    import win32api
+    import win32con
+    import win32clipboard
+    import httpx
+    import ollama
+    import pydantic
+    import send2trash
+except ImportError as _import_err:
+    _err_msg = (
+        f"Критическая ошибка импорта зависимостей: {_import_err}\n"
+        "Запустите: run.bat --doctor или pip install -r requirements.txt"
+    )
+    logger.critical(_err_msg)
+    env_check.log_startup_error(_LOG_DIR, _err_msg)
+    env_check.show_fatal_error_dialog("Ошибка запуска ContextAI", _err_msg)
+    sys.exit(1)
 
 import config as cfg_module
 import agent as agent_module
@@ -26,18 +102,17 @@ import ollama_manager as om
 import tools as tools_module
 import extensions as ext_module
 
-# ─── Настройка логов ─────────────────────────────────────────────────────────
+# ─── Настройка расширенного логирования (при --debug) ─────────────────────────
 
 def setup_logging(debug: bool = False) -> None:
     cfg_module._ensure_dirs()
     handlers: list[logging.Handler] = []
 
-    # Файловый хендлер с ротацией
     try:
         from logging.handlers import RotatingFileHandler
         fh = RotatingFileHandler(
             cfg_module.LOG_DIR / "app.log",
-            maxBytes=1024 * 1024,  # 1 МБ
+            maxBytes=1024 * 1024,
             backupCount=5,
             encoding="utf-8",
         )
@@ -55,13 +130,13 @@ def setup_logging(debug: bool = False) -> None:
         level=logging.DEBUG if debug else logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         handlers=handlers,
+        force=True,
     )
-
-logger = logging.getLogger(__name__)
 
 # ─── Single-Instance через именованный мьютекс ────────────────────────────────
 
 MUTEX_NAME = "Global\\ContextAI_SingleInstance"
+WINDOW_BACKGROUND_COLOR = "#FFFFFF"  # pywebview принимает только формат #RRGGBB
 _mutex_handle = None
 
 
@@ -163,70 +238,122 @@ class HotkeyThread(threading.Thread):
         super().__init__(daemon=True, name="hotkey-thread")
         self.app = app
         self._running = True
+        self._thread_id: int = 0
+        self.registration_ready = threading.Event()
 
     def run(self) -> None:
-        user32 = ctypes.windll.user32
-        self._register_hotkeys(user32)
+        try:
+            user32 = ctypes.windll.user32
+            self._thread_id = threading.get_ident()
+            self._register_hotkeys(user32)
+        except Exception as exc:
+            self.app.hotkey_registered = False
+            self.app.hotkey_error = f"Ошибка запуска обработчика горячих клавиш: {exc}"
+            logger.exception(self.app.hotkey_error)
+            self.registration_ready.set()
+            return
+
+        self.registration_ready.set()
         msg = ctypes.wintypes.MSG()
-        while self._running:
-            ret = user32.GetMessageW(ctypes.byref(msg), None, WM_HOTKEY, WM_HOTKEY)
-            if ret <= 0:
-                break
-            if msg.message == WM_HOTKEY:
-                hid = msg.wParam
-                if hid == 1:
-                    self.app.on_hotkey()
-                elif hid == 2:
-                    self.app.on_hotkey_screenshot()
+        try:
+            while self._running:
+                ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if ret <= 0:
+                    break
+                if msg.message == WM_HOTKEY:
+                    hid = msg.wParam
+                    if hid == 1:
+                        self.app.on_hotkey()
+                    elif hid == 2:
+                        self.app.on_hotkey_screenshot()
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            try:
+                user32.UnregisterHotKey(None, 1)
+                user32.UnregisterHotKey(None, 2)
+                logger.info("Хоткеи успешно освобождены")
+            except Exception as exc:
+                logger.debug("Ошибка освобождения хоткеев: %s", exc)
 
     def _register_hotkeys(self, user32) -> None:
         cfg = self.app.cfg
         hk = cfg.get("hotkey", {"modifiers": ["ctrl", "alt"], "key": "space"})
         mods = _mods_flags(hk.get("modifiers", ["ctrl", "alt"]))
         vk = _vk_code(hk.get("key", "space"))
+        kernel32 = ctypes.windll.kernel32
+        get_last_error = getattr(user32, "GetLastError", None)
+        if not callable(get_last_error):
+            kernel32.SetLastError(0)
         if not user32.RegisterHotKey(None, 1, mods, vk):
-            logger.warning("Не удалось зарегистрировать основной хоткей")
+            err = get_last_error() if callable(get_last_error) else kernel32.GetLastError()
+            reason = (
+                "Комбинация уже занята другим приложением."
+                if err == 1409
+                else "Проверьте комбинацию и разрешения приложения."
+            )
+            err_msg = f"Не удалось зарегистрировать основной хоткей Ctrl+Alt+Space (код ошибки Win32: {err}). {reason}"
+            logger.warning(err_msg)
+            self.app.hotkey_registered = False
+            self.app.hotkey_error = err_msg
+        else:
+            self.app.hotkey_registered = True
+            self.app.hotkey_error = None
+            logger.info("Основной хоткей Ctrl+Alt+Space успешно зарегистрирован")
 
         hk2 = cfg.get("hotkey_screenshot",
                        {"modifiers": ["ctrl", "alt", "shift"], "key": "space"})
         mods2 = _mods_flags(hk2.get("modifiers", ["ctrl", "alt", "shift"]))
         vk2 = _vk_code(hk2.get("key", "space"))
+        if not callable(get_last_error):
+            kernel32.SetLastError(0)
         if not user32.RegisterHotKey(None, 2, mods2, vk2):
-            logger.warning("Не удалось зарегистрировать хоткей скриншота")
+            err2 = get_last_error() if callable(get_last_error) else kernel32.GetLastError()
+            logger.warning("Не удалось зарегистрировать хоткей скриншота (код %s)", err2)
+        else:
+            logger.info("Хоткей скриншота успешно зарегистрирован")
+
+        self.registration_ready.set()
 
     def stop(self) -> None:
         self._running = False
-        user32 = ctypes.windll.user32
-        user32.UnregisterHotKey(None, 1)
-        user32.UnregisterHotKey(None, 2)
-        user32.PostQuitMessage(0)
+        if self._thread_id:
+            try:
+                WM_QUIT = 0x0012
+                ctypes.windll.user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
+            except Exception:
+                pass
 
 
 # ─── Трей ─────────────────────────────────────────────────────────────────────
 
-def _make_tray_icon() -> "PIL.Image.Image":
-    from PIL import Image, ImageDraw
+def _make_tray_icon() -> "Image.Image":
     img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    # Простая иконка: градиентный кружок
     draw.ellipse([4, 4, 60, 60], fill="#0071e3")
     draw.text((20, 18), "AI", fill="white")
     return img
 
 
 def setup_tray(app: "ContextAIApp") -> None:
-    import pystray
-    from PIL import Image
-
     icon_img = _make_tray_icon()
-    menu = pystray.Menu(
+
+    def _show_action():
+        app.show_window()
+
+    menu_items = [
         pystray.MenuItem("ContextAI", None, enabled=False),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Показать", lambda: app.show_window()),
+        pystray.MenuItem("Показать окно ContextAI", _show_action, default=True),
+    ]
+
+    menu_items.extend([
         pystray.MenuItem("Настройки", lambda: app.open_settings_from_tray()),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Выход", lambda: app.quit()),
-    )
+    ])
+
+    menu = pystray.Menu(*menu_items)
     app.tray = pystray.Icon("ContextAI", icon_img, "ContextAI", menu)
     threading.Thread(target=app.tray.run, daemon=True, name="tray").start()
 
@@ -238,6 +365,10 @@ class JSBridge:
 
     def __init__(self, app: "ContextAIApp"):
         self.app = app
+        # pywebview recursively inspects non-callable attributes to expose API
+        # methods. ContextAIApp contains native COM/WebView objects; keep it
+        # internal to avoid traversing COM properties off the UI thread.
+        self.app._serializable = False
 
     def get_initial_state(self) -> dict:
         app = self.app
@@ -247,6 +378,9 @@ class JSBridge:
         return {
             "model": cfg.get("model", "qwen3-vl:2b"),
             "animations": cfg.get("animations", True),
+            "theme": cfg.get("theme", "system"),
+            "deep_thinking": cfg.get("deep_thinking", False),
+            "see_window_default": cfg.get("see_window_default", False),
             "capabilities": caps,
             "quick_commands": cfg.get("quick_commands", []),
             "needs_setup": not cfg_module.CONFIG_FILE.exists() or app.needs_setup,
@@ -261,11 +395,19 @@ class JSBridge:
         if self.app.current_agent:
             self.app.current_agent.stop()
 
-    def set_deep_thinking(self, enabled: bool) -> None:
-        self.app.cfg["deep_thinking"] = enabled
+    def confirm_action(self, approved: bool) -> None:
+        """Получить решение из диалога подтверждения в интерфейсе."""
+        self.app._confirm_result(bool(approved))
 
-    def set_see_window(self, enabled: bool) -> None:
-        self.app.cfg["see_window_default"] = enabled
+    def set_deep_thinking(self, enabled: bool) -> dict:
+        self.app.cfg["deep_thinking"] = bool(enabled)
+        cfg_module.save(self.app.cfg)
+        return {"ok": True, "enabled": bool(enabled)}
+
+    def set_see_window(self, enabled: bool) -> dict:
+        self.app.cfg["see_window_default"] = bool(enabled)
+        cfg_module.save(self.app.cfg)
+        return {"ok": True, "enabled": bool(enabled)}
 
     def set_pinned(self, pinned: bool) -> None:
         self.app.pinned = pinned
@@ -274,15 +416,88 @@ class JSBridge:
         if not self.app.pinned:
             self.app.hide_window()
 
+    def on_window_blur(self) -> None:
+        """Обработчик blur от WebView: у pywebview нет события events.blur."""
+        if self.app.cfg.get("hide_on_focus_loss", True) and not self.app.pinned:
+            self.app.hide_window()
+
+    def resize_window(self, width: int, height: int) -> None:
+        """Изменить размер безрамочного окна из его пользовательской ручки."""
+        self.app.resize_window(width, height)
+
+    def get_window_position(self) -> dict[str, int]:
+        return self.app.get_window_position()
+
+    def move_window(self, x: int, y: int) -> None:
+        self.app.move_window(x, y)
+
     def retry_setup(self) -> None:
         self.app.run_setup()
 
     def get_settings(self) -> dict:
-        return dict(self.app.cfg)
+        settings = dict(self.app.cfg)
+        try:
+            import context_menu
+            settings["context_menu_enabled"] = context_menu.check_status()["all_installed"]
+        except Exception:
+            logger.exception("Не удалось проверить контекстное меню Проводника")
+        return settings
 
-    def set_setting(self, key: str, value: Any) -> None:
+    def get_extension_status(self) -> dict:
+        import extensions
+        return extensions.get_extension_status()
+
+    def choose_extension_library_folder(self) -> dict:
+        if not self.app.window:
+            return {"status": "cancelled"}
+        try:
+            selected = self.app.window.create_file_dialog(webview.FileDialog.FOLDER)
+            if isinstance(selected, (list, tuple)):
+                selected = selected[0] if selected else None
+            return {"status": "selected", "path": str(selected)} if selected else {"status": "cancelled"}
+        except Exception as exc:
+            logger.exception("Не удалось выбрать папку библиотеки расширений")
+            return {"status": "error", "error": str(exc)}
+
+    def set_setting(self, key: str, value: Any) -> dict:
+        if key == "extension_library_path" and not Path(str(value)).expanduser().is_dir():
+            return {"ok": False, "error": "Указанная папка не найдена"}
+        previous_cfg = copy.deepcopy(self.app.cfg)
         self.app.cfg[key] = value
-        cfg_module.save(self.app.cfg)
+        try:
+            if key == "autostart":
+                self.app.set_autostart(bool(value))
+            elif key == "context_menu_enabled":
+                import context_menu
+                if bool(value):
+                    ok, _ = context_menu.install()
+                else:
+                    ok, _ = context_menu.uninstall()
+                if not ok:
+                    if bool(value):
+                        context_menu.uninstall()
+                    raise RuntimeError("Не удалось полностью изменить контекстное меню Проводника")
+            if key == "auto_hardware":
+                self.app.apply_hardware_mode("auto" if value else "manual")
+            elif key == "hardware_mode":
+                self.app.apply_hardware_mode(str(value))
+            elif key in {"num_ctx", "keep_alive"} and not self.app.cfg.get("auto_hardware", True):
+                profile = dict(self.app.cfg.get("profile", {}))
+                profile[key] = value
+                self.app.cfg["profile"] = profile
+            cfg_module.save(self.app.cfg)
+            if key == "animations":
+                self.app._js(f"window.applyAnimationPreference && window.applyAnimationPreference({json.dumps(bool(value))})")
+            return {"ok": True, "key": key, "value": value}
+        except Exception as exc:
+            self.app.cfg.clear()
+            self.app.cfg.update(previous_cfg)
+            try:
+                cfg_module.save(self.app.cfg)
+            except Exception:
+                logger.exception("Не удалось откатить настройку %s", key)
+            logger.exception("Не удалось применить настройку %s", key)
+            return {"ok": False, "error": str(exc)}
 
     def reset_system_prompt(self) -> str:
         default = cfg_module.DEFAULT_CONFIG["system_prompt"]
@@ -290,9 +505,13 @@ class JSBridge:
         cfg_module.save(self.app.cfg)
         return default
 
-    def set_model(self, model: str) -> None:
+    def set_model(self, model: str) -> dict:
         self.app.cfg["model"] = model
+        caps = om.get_capabilities(model, self.app.cfg.get("ollama_port", 11434))
+        self.app.cfg["capabilities"] = caps
         cfg_module.save(self.app.cfg)
+        self.app._js(f"window.updateModelCapabilities && window.updateModelCapabilities({json.dumps(caps)})")
+        return {"ok": True, "model": model, "capabilities": caps}
 
     def list_models(self) -> list:
         port = self.app.cfg.get("ollama_port", 11434)
@@ -310,13 +529,28 @@ class JSBridge:
             self.app._js(f"showToast({json.dumps(msg)})")
         threading.Thread(target=run, daemon=True).start()
 
-    def delete_model(self, model: str) -> None:
+    def delete_model(self, model: str) -> bool:
         port = self.app.cfg.get("ollama_port", 11434)
-        om.delete_model(model, port)
+        return om.delete_model(model, port)
 
-    def import_gguf(self) -> None:
-        # TODO: открыть диалог выбора файла через webview
-        pass
+    def import_gguf(self) -> dict:
+        path = self.app.choose_file(("Файлы GGUF (*.gguf)",))
+        return {"status": "selected", "path": path} if path else {"status": "cancelled"}
+
+    def confirm_import_gguf(self, gguf_path: str, model_name: str) -> None:
+        source = Path(gguf_path).expanduser().resolve()
+        if source.suffix.lower() != ".gguf" or not source.is_file():
+            self.app._toast("Выберите существующий файл .gguf")
+            return
+        name = model_name.strip()
+        if not name or any(ch.isspace() for ch in name):
+            self.app._toast("Укажите имя модели без пробелов")
+            return
+
+        def run():
+            ok = om.import_gguf(str(source), name, self.app.cfg.get("ollama_port", 11434))
+            self.app._toast(f"Модель {name} импортирована" if ok else f"Не удалось импортировать {name}")
+        threading.Thread(target=run, daemon=True, name="gguf-import").start()
 
     def get_hardware_info(self) -> dict:
         hw = hw_module.detect()
@@ -341,7 +575,17 @@ class JSBridge:
             profile = hw_module.choose_profile(hw)
             url = f"http://127.0.0.1:{self.app.cfg.get('ollama_port', 11434)}"
             result = hw_module.calibrate(profile, url, self.app.cfg.get("model", "qwen3-vl:2b"))
-            self.app.cfg["profile"] = result["profile"].to_dict()
+            profile_data = result["profile"].to_dict()
+            mode = self.app.cfg.get("hardware_mode", "auto")
+            if mode == "eco":
+                profile_data["num_ctx"] = min(int(profile_data.get("num_ctx", 4096)), 4096)
+                profile_data["keep_alive"] = "2m" if hw.on_battery else "5m"
+            elif mode == "max":
+                profile_data["num_ctx"] = min(int(profile_data.get("num_ctx", 4096)), 4096) if hw.on_battery else 32768
+                profile_data["keep_alive"] = "2m" if hw.on_battery else "60m"
+            self.app.cfg["profile"] = profile_data
+            self.app.cfg["num_ctx"] = profile_data.get("num_ctx", self.app.cfg.get("num_ctx", 8192))
+            self.app.cfg["keep_alive"] = profile_data.get("keep_alive", self.app.cfg.get("keep_alive", "10m"))
             self.app.cfg["hw_speed"] = result["tokens_per_sec"]
             cfg_module.save(self.app.cfg)
             msg = f"Готово: {result['tokens_per_sec']} ток/с"
@@ -360,19 +604,45 @@ class JSBridge:
     def remove_context(self, chip_id: str) -> None:
         self.app.context_chips.pop(chip_id, None)
 
-    def quick_command(self, idx: int) -> None:
+    def quick_command(self, idx: int) -> dict:
         cmds = self.app.cfg.get("quick_commands", [])
-        if 0 <= idx < len(cmds):
-            cmd = cmds[idx]
-            prompt = cmd.get("prompt", "")
-            # Подставляем плейсхолдеры
-            ctx_text = ""
-            for chip in self.app.context_chips.values():
-                ctx_text += context_module.context_to_prompt_block(
-                    context_module.ContextInfo(**chip) if isinstance(chip, dict) else chip
-                )
-            prompt = prompt.replace("{context}", ctx_text)
-            self.app.send_message(prompt, list(self.app.context_chips.values()))
+        if not isinstance(idx, int) or not 0 <= idx < len(cmds):
+            return {"ok": False, "error": "Быстрая команда не найдена."}
+        cmd = cmds[idx]
+        prompt = str(cmd.get("prompt", ""))
+        # Подставляем плейсхолдеры
+        ctx_text = ""
+        selection_text = ""
+        file_paths: list[str] = []
+        context_payloads: list[dict[str, Any]] = []
+        for chip_id, chip in self.app.context_chips.items():
+            info = context_module.ContextInfo(**chip) if isinstance(chip, dict) else chip
+            ctx_text += context_module.context_to_prompt_block(info)
+            context_payloads.append({
+                "id": chip_id,
+                "type": info.type,
+                "summary": info.summary,
+                "items": info.items,
+                "truncated": info.truncated,
+                "screenshot_b64": info.screenshot_b64,
+                "window_title": info.window_title,
+                "process_name": info.process_name,
+            })
+            if getattr(info, "type", "") == "text":
+                selection_text += "\n".join(str(item.get("content", "")) for item in info.items or [])
+            if getattr(info, "type", "") == "files":
+                file_paths.extend(str(item) for item in (info.items or []) if isinstance(item, (str, Path)))
+        prompt = prompt.replace("{context}", ctx_text)
+        prompt = prompt.replace("{selection}", selection_text or ctx_text)
+        prompt = prompt.replace("{files}", "\n".join(file_paths)).strip()
+        if not prompt:
+            return {"ok": False, "error": f"У команды «{cmd.get('name', 'Без названия')}» не задан текст запроса."}
+        self.app.send_message(
+            prompt,
+            context_payloads,
+            deep_thinking=bool(cmd.get("deep_thinking", False)),
+        )
+        return {"ok": True}
 
     def paste_to_source_window(self, text: str) -> None:
         self.app.paste_to_source_window(text)
@@ -383,20 +653,232 @@ class JSBridge:
     def clear_history(self) -> None:
         try:
             cfg_module.HISTORY_DB.unlink(missing_ok=True)
-        except Exception:
-            pass
+            self.app._toast("История очищена")
+        except Exception as exc:
+            logger.exception("Не удалось очистить историю")
+            self.app._toast(f"Не удалось очистить историю: {exc}")
 
-    def add_skill(self) -> None:
-        pass  # TODO: диалог выбора файла
+    def add_skill(self) -> dict:
+        path = self.app.choose_file(("Скилы (*.py;*.md)", "Python (*.py)", "Markdown (*.md)", "Все файлы (*.*)"))
+        if not path:
+            return {"status": "cancelled"}
+        source = Path(path).resolve()
+        ext = source.suffix.lower()
+        if ext not in (".py", ".md") or not source.is_file():
+            return {"status": "error", "error": "Поддерживаются только файлы скилов .py или .md"}
+        try:
+            import extensions
+            sha = extensions._compute_sha256(source)
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)}
+        kind = "prompt_skill" if ext == ".md" else "skill"
+        name = source.stem if (ext != ".md" or source.stem.casefold() != "skill") else source.parent.name
+        return {"status": "confirm", "path": str(source), "sha256": sha, "name": name, "kind": kind, "ext": ext}
 
-    def add_mcp_server(self) -> None:
-        pass  # TODO
+    def confirm_skill_import(self, source_path: str, sha256: str, approved: bool) -> dict:
+        if not approved:
+            return {"ok": False, "error": "Импорт отменён"}
+        import extensions
+        source = Path(source_path).resolve()
+        ext = source.suffix.lower()
+        if ext not in (".py", ".md") or not source.is_file():
+            return {"ok": False, "error": "Файл скила не найден"}
+        if extensions._compute_sha256(source) != sha256:
+            return {"ok": False, "error": "Файл изменился после подтверждения. Выберите его заново."}
+
+        # ── Импорт Markdown-скила (Prompt Skill) ─────────────────────────────
+        if ext == ".md":
+            import extension_library
+            cfg_module.PROMPT_SKILLS_DIR.mkdir(parents=True, exist_ok=True)
+            if source.stat().st_size > 2 * 1024 * 1024:
+                return {"ok": False, "error": "Файл инструкции (.md) слишком большой (максимум 2 МБ)"}
+
+            base_name = source.stem if source.stem.casefold() != "skill" else source.parent.name
+            base = extension_library._slug(base_name)
+            target_dir = cfg_module.PROMPT_SKILLS_DIR / base
+            suffix = 2
+            while target_dir.exists():
+                target_dir = cfg_module.PROMPT_SKILLS_DIR / f"{base}_{suffix}"
+                suffix += 1
+
+            target_dir.mkdir(parents=True, exist_ok=False)
+            import shutil
+            # Если это SKILL.md внутри папки скила, копируем файлы папки; иначе один .md файл
+            if source.name.casefold() == "skill.md" and source.parent != source.parent.parent:
+                for entry in source.parent.rglob("*"):
+                    if entry.is_file() and not entry.is_symlink():
+                        try:
+                            rel = entry.relative_to(source.parent)
+                            dest_file = target_dir / rel
+                            dest_file.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(entry, dest_file)
+                        except Exception:
+                            pass
+            else:
+                shutil.copy2(source, target_dir / "SKILL.md")
+
+            record = {"name": base_name, "folder": target_dir.name, "enabled": True}
+            prompt_skills = [x for x in self.app.cfg.get("prompt_skills", []) if x.get("folder") != target_dir.name]
+            prompt_skills.append(record)
+            self.app.cfg["prompt_skills"] = prompt_skills
+            cfg_module.save(self.app.cfg)
+            self.app._js("window.refreshSettings && window.refreshSettings()")
+            return {"ok": True, "kind": "prompt_skill", "name": base_name, "folder": target_dir.name}
+
+        # ── Импорт Python-скила (Code Tool) ──────────────────────────────────
+        cfg_module.SKILLS_DIR.mkdir(parents=True, exist_ok=True)
+        if source.stat().st_size > 1024 * 1024:
+            return {"ok": False, "error": "Файл скила слишком большой (максимум 1 МБ)"}
+        target = cfg_module.SKILLS_DIR / source.name
+        old_contents = target.read_bytes() if target.exists() and target.resolve() != source else None
+        if target.resolve() != source:
+            import shutil
+            staged = target.with_name(target.name + ".importing")
+            try:
+                shutil.copy2(source, staged)
+                os.replace(staged, target)
+            finally:
+                staged.unlink(missing_ok=True)
+        record = {"name": target.stem, "file": target.name, "sha256": sha256, "enabled": True}
+        skills = [x for x in self.app.cfg.get("skills", []) if x.get("file") != target.name]
+        skills.append(record)
+        confirmed = {str(target): sha256}
+        ok, current_hash, schemas = extensions.load_skill(target, confirmed)
+        if not ok:
+            if old_contents is not None:
+                target.write_bytes(old_contents)
+            elif target.exists() and target.resolve() != source:
+                target.unlink(missing_ok=True)
+            return {"ok": False, "error": f"Скил не загрузился ({current_hash})"}
+        self.app.cfg["skills"] = skills
+        cfg_module.save(self.app.cfg)
+        self.app._js("window.refreshSettings && window.refreshSettings()")
+        return {"ok": True, "kind": "skill", "tools": len(schemas), "name": target.stem}
+
+    def add_mcp_server(self, name: str, command: str = "", args_json: str = "[]", url: str = "") -> None:
+        try:
+            import extensions
+            args = json.loads(args_json or "[]")
+            if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
+                raise ValueError("Аргументы должны быть JSON-массивом строк")
+            name = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in name.strip())
+            url = url.strip()
+            if not name or (not url and not command.strip()):
+                raise ValueError("Укажите имя и команду или HTTP URL MCP-сервера")
+            server = {"name": name, "command": command.strip(), "args": args, "enabled": True}
+            if url:
+                server["url"] = url
+            self.app._toast(f"Подключение к MCP {name}…")
+
+            def run():
+                result = extensions.connect_mcp_server(server)
+                if result.get("ok"):
+                    servers = [s for s in self.app.cfg.get("mcp_servers", []) if s.get("name") != name]
+                    servers.append(server)
+                    self.app.cfg["mcp_servers"] = servers
+                    cfg_module.save(self.app.cfg)
+                    self.app._toast(f"MCP {name}: подключено, инструментов {result.get('tools', 0)}")
+                    self.app._js("window.refreshSettings && window.refreshSettings()")
+                else:
+                    self.app._toast(f"Не удалось подключить {name}: {result.get('error', 'ошибка')}")
+            threading.Thread(target=run, daemon=True, name=f"mcp-{name}").start()
+        except Exception as exc:
+            self.app._toast(f"Параметры MCP некорректны: {exc}")
+
+    def set_extension_enabled(self, kind: str, name: str, enabled: bool) -> dict:
+        import extensions
+        enabled = bool(enabled)
+        if kind == "prompt_skill":
+            item = next((x for x in self.app.cfg.get("prompt_skills", [])
+                         if x.get("name") == name or x.get("folder") == name), None)
+            if not item:
+                return {"ok": False, "error": "Инструкция-скил не найдена"}
+            item["enabled"] = enabled
+            cfg_module.save(self.app.cfg)
+            return {"ok": True, "enabled": enabled}
+        if kind == "skill":
+            skills = self.app.cfg.get("skills", [])
+            item = next((x for x in skills if x.get("name") == name or Path(x.get("file", "")).stem == name), None)
+            if not item:
+                return {"ok": False, "error": "Скил не найден"}
+            if enabled:
+                path = (cfg_module.SKILLS_DIR / item.get("file", "")).resolve()
+                if path.parent != cfg_module.SKILLS_DIR.resolve() or not path.is_file():
+                    return {"ok": False, "error": "Файл скила не найден в папке приложения"}
+                ok, digest, schemas = extensions.load_skill(path, {str(path): item.get("sha256", "")})
+                if not ok:
+                    return {"ok": False, "error": "Файл изменён или скил содержит ошибку; импортируйте его повторно"}
+            else:
+                extensions.unload_skill(item.get("file", name))
+            item["enabled"] = enabled
+            cfg_module.save(self.app.cfg)
+            return {"ok": True, "enabled": enabled}
+        if kind != "mcp":
+            return {"ok": False, "error": "Неизвестный тип расширения"}
+        server = next((x for x in self.app.cfg.get("mcp_servers", []) if x.get("name") == name), None)
+        if not server:
+            return {"ok": False, "error": "MCP-сервер не найден"}
+        if not enabled:
+            try:
+                extensions.disconnect_mcp_server(name)
+            except Exception:
+                logger.exception("Ошибка отключения MCP %s", name)
+            server["enabled"] = False
+            cfg_module.save(self.app.cfg)
+            return {"ok": True, "enabled": False}
+
+        self.app._toast(f"Подключение к MCP {name}…")
+        def run():
+            result = extensions.connect_mcp_server(server)
+            if result.get("ok"):
+                server["enabled"] = True
+                cfg_module.save(self.app.cfg)
+                self.app._toast(f"MCP {name}: подключено")
+            else:
+                self.app._toast(f"Не удалось подключить {name}: {result.get('error', 'ошибка')}")
+            self.app._js("window.refreshSettings && window.refreshSettings()")
+        threading.Thread(target=run, daemon=True, name=f"mcp-enable-{name}").start()
+        return {"ok": True, "pending": True}
+
+    def remove_extension(self, kind: str, name: str) -> dict:
+        import extensions
+        if kind == "skill":
+            skills = self.app.cfg.get("skills", [])
+            item = next((x for x in skills if x.get("name") == name or Path(x.get("file", "")).stem == name), None)
+            if not item:
+                return {"ok": False, "error": "Скил не найден"}
+            extensions.unload_skill(item.get("file", name))
+            self.app.cfg["skills"] = [x for x in skills if x is not item]
+        elif kind == "prompt_skill":
+            installed = self.app.cfg.get("prompt_skills", [])
+            item = next((x for x in installed if x.get("name") == name or x.get("folder") == name), None)
+            if not item:
+                return {"ok": False, "error": "Инструкция-скил не найдена"}
+            self.app.cfg["prompt_skills"] = [x for x in installed if x is not item]
+            folder = (cfg_module.PROMPT_SKILLS_DIR / item.get("folder", "")).resolve()
+            if folder.parent == cfg_module.PROMPT_SKILLS_DIR.resolve():
+                import shutil
+                shutil.rmtree(folder, ignore_errors=True)
+        elif kind == "mcp":
+            servers = self.app.cfg.get("mcp_servers", [])
+            if not any(x.get("name") == name for x in servers):
+                return {"ok": False, "error": "MCP-сервер не найден"}
+            self.app.cfg["mcp_servers"] = [x for x in servers if x.get("name") != name]
+            try:
+                extensions.disconnect_mcp_server(name)
+            except Exception:
+                logger.exception("Ошибка отключения MCP %s", name)
+        else:
+            return {"ok": False, "error": "Неизвестный тип расширения"}
+        cfg_module.save(self.app.cfg)
+        self.app._js("window.refreshSettings && window.refreshSettings()")
+        return {"ok": True}
 
 
 # ─── Главный класс приложения ─────────────────────────────────────────────────
 
 class ContextAIApp:
-    def __init__(self, cfg: dict, debug: bool = False):
+    def __init__(self, cfg: dict, debug: bool = False, initial_paths: list[str] | None = None):
         self.cfg = cfg
         self.debug = debug
         self.window: Optional[webview.Window] = None
@@ -405,54 +887,163 @@ class ContextAIApp:
         self.current_agent: Optional[agent_module.Agent] = None
         self.pinned = False
         self.needs_setup = False
+        self.hotkey_registered = False
+        self.hotkey_error: Optional[str] = None
+        self.pending_paths: list[str] = list(initial_paths or [])
         self.context_chips: dict[str, Any] = {}  # id -> ContextInfo
         self.source_hwnd = 0  # HWND окна, из которого вызвали утилиту
         self._js_queue: queue.Queue = queue.Queue()
+        self._window_position = (self._center_x() - 340, self._center_y_top() - 210)
+
+    def apply_hardware_mode(self, mode: str) -> None:
+        """Применить авто/eco/max или оставить параметры под ручным контролем."""
+        if mode not in {"auto", "eco", "max", "manual"}:
+            raise ValueError("Неизвестный режим железа")
+        self.cfg["hardware_mode"] = mode
+        self.cfg["auto_hardware"] = mode != "manual"
+        if mode == "manual":
+            return
+        hw = hw_module.detect()
+        profile = hw_module.choose_profile(hw).to_dict()
+        if mode == "eco":
+            profile["num_ctx"] = min(int(profile.get("num_ctx", 4096)), 4096)
+            profile["keep_alive"] = "2m" if hw.on_battery else "5m"
+        elif mode == "max":
+            profile["num_ctx"] = min(int(profile.get("num_ctx", 4096)), 4096) if hw.on_battery else 32768
+            profile["keep_alive"] = "2m" if hw.on_battery else "60m"
+        self.cfg["profile"] = profile
+        self.cfg["num_ctx"] = int(profile.get("num_ctx", self.cfg.get("num_ctx", 8192)))
+        self.cfg["keep_alive"] = profile.get("keep_alive", self.cfg.get("keep_alive", "10m"))
+        self.cfg["hardware"] = {"fingerprint": hw_module.fingerprint(hw)}
 
     # ── Окно ─────────────────────────────────────────────────────────────────
     def create_window(self) -> None:
-        ui_dir = cfg_module.APP_DIR / "ui"
+        ui_dir = getattr(cfg_module, "STATIC_DIR", cfg_module.APP_DIR) / "ui"
+        if not ui_dir.exists():
+            ui_dir = cfg_module.APP_DIR / "ui"
         url = str(ui_dir / "index.html")
         self.window = webview.create_window(
             title="ContextAI",
             url=url,
             width=680,
             height=420,
-            resizable=False,
+            x=self._window_position[0],
+            y=self._window_position[1],
+            resizable=True,
             frameless=True,
+            # The UI header moves the window with screen-coordinate deltas.
+            easy_drag=False,
             on_top=True,
-            background_color="#00000000",
+            background_color=WINDOW_BACKGROUND_COLOR,
             js_api=JSBridge(self),
             hidden=True,
-            min_size=(400, 200),
+            min_size=(480, 320),
         )
         self.window.events.closed += self._on_window_closed
-        if self.cfg.get("hide_on_focus_loss", True):
-            self.window.events.blur += self._on_focus_loss
 
     def _on_window_closed(self) -> None:
-        pass
-
-    def _on_focus_loss(self) -> None:
-        if not self.pinned:
-            self.hide_window()
+        # Пользовательское закрытие окна завершает приложение, чтобы пункт
+        # в трее не оставался с уже уничтоженным WebView.
+        if not getattr(self, "_quitting", False):
+            self._quitting = True
+            try:
+                import extensions
+                extensions.shutdown_extensions()
+            except Exception:
+                logger.exception("Ошибка закрытия расширений после закрытия окна")
+            om.stop_server()
+            if self.tray:
+                self.tray.stop()
+            if self.hotkey_thread:
+                self.hotkey_thread.stop()
 
     def show_window(self) -> None:
         if self.window:
             self.window.show()
-            self.window.move(
-                self._center_x() - 340,
-                self._center_y_top() - 210,
-            )
             self._js("document.getElementById('prompt-input')?.focus()")
+
+    def resize_window(self, width: int, height: int) -> None:
+        """Resize while keeping the frameless window inside the primary screen."""
+        if not self.window:
+            return
+        try:
+            user32 = ctypes.windll.user32
+            try:
+                scale = user32.GetDpiForSystem() / 96
+            except Exception:
+                scale = 1
+            max_width = max(480, round(user32.GetSystemMetrics(0) / scale))
+            max_height = max(320, round(user32.GetSystemMetrics(1) / scale))
+            safe_width = max(480, min(int(width), max_width))
+            safe_height = max(320, min(int(height), max_height))
+            self.window.resize(safe_width, safe_height)
+        except (TypeError, ValueError, OSError) as exc:
+            logger.warning("Не удалось изменить размер окна: %s", exc)
+
+    def get_window_position(self) -> dict[str, int]:
+        """Return the top-left corner in the logical pixel units used by pywebview."""
+        if not self.window:
+            return {"x": self._window_position[0], "y": self._window_position[1]}
+        try:
+            hwnd = self.window.native.Handle.ToInt32()
+            rect = ctypes.wintypes.RECT()
+            user32 = ctypes.windll.user32
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                raise OSError("GetWindowRect завершился с ошибкой")
+            try:
+                scale = user32.GetDpiForWindow(hwnd) / 96
+            except Exception:
+                scale = 1
+            position = (round(rect.left / scale), round(rect.top / scale))
+            self._window_position = position
+        except Exception as exc:
+            logger.debug("Не удалось прочитать позицию окна: %s", exc)
+        return {"x": self._window_position[0], "y": self._window_position[1]}
+
+    def move_window(self, x: int, y: int) -> None:
+        """Move to an absolute logical position (matching the pointer coordinates)."""
+        if not self.window:
+            return
+        try:
+            self._window_position = (int(x), int(y))
+            self.window.move(*self._window_position)
+        except (TypeError, ValueError, OSError) as exc:
+            logger.warning("Не удалось переместить окно: %s", exc)
 
     def show_with_paths(self, paths: list[str]) -> None:
         """Показать окно с добавлением переданных файлов/папок в чипы контекста."""
-        self.show_window()
         if not paths:
+            self.show_window()
             return
 
-        valid_paths = [str(Path(p).resolve()) for p in paths if Path(p).exists()]
+        if self.needs_setup:
+            # Сохраняем пути, пока идёт начальная настройка (не теряем их)
+            for p in paths:
+                if p not in self.pending_paths:
+                    self.pending_paths.append(p)
+            self.show_window()
+            return
+
+        self.show_window()
+
+        valid_paths: list[str] = []
+        invalid_paths: list[str] = []
+        for p in paths:
+            try:
+                p_obj = Path(p).resolve()
+                if p_obj.exists():
+                    valid_paths.append(str(p_obj))
+                else:
+                    invalid_paths.append(p)
+            except Exception:
+                invalid_paths.append(p)
+
+        if invalid_paths:
+            logger.warning("Переданные пути не существуют или недоступны: %s", invalid_paths)
+            inv_str = ", ".join(Path(x).name for x in invalid_paths[:2])
+            safe_msg = json.dumps(f"Путь не найден: {inv_str}", ensure_ascii=False)
+            self._js(f"window.showToast && window.showToast({safe_msg})")
+
         if not valid_paths:
             return
 
@@ -479,6 +1070,15 @@ class ContextAIApp:
             self._js(f"window.onContext && window.onContext({js_ctx})")
 
         threading.Thread(target=_push, daemon=True).start()
+
+    def flush_pending_paths(self) -> None:
+        """Переносит отложенные пути в контекст и передает в UI."""
+        if not self.pending_paths:
+            return
+        self.needs_setup = False
+        to_send = list(self.pending_paths)
+        self.pending_paths.clear()
+        self.show_with_paths(to_send)
 
     def hide_window(self) -> None:
         if self.window:
@@ -509,6 +1109,39 @@ class ContextAIApp:
                 self.window.evaluate_js(code)
             except Exception as exc:
                 logger.debug("JS eval error: %s", exc)
+
+    def _toast(self, message: str) -> None:
+        self._js(f"window.showToast && window.showToast({json.dumps(str(message), ensure_ascii=False)})")
+
+    def choose_file(self, file_types: tuple[str, ...]) -> Optional[str]:
+        """Открыть системный диалог выбора файла из API-моста."""
+        if not self.window:
+            return None
+        try:
+            selected = self.window.create_file_dialog(webview.FileDialog.OPEN, file_types=file_types)
+            if isinstance(selected, (list, tuple)):
+                return str(selected[0]) if selected else None
+            return str(selected) if selected else None
+        except Exception:
+            logger.exception("Не удалось открыть диалог выбора файла")
+            return None
+
+    def set_autostart(self, enabled: bool) -> None:
+        """Создать или удалить запись запуска текущей версии приложения."""
+        run_key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, run_key_path) as key:
+            value_name = "ContextAI"
+            if enabled:
+                if getattr(sys, "frozen", False):
+                    command = subprocess.list2cmdline([sys.executable])
+                else:
+                    command = subprocess.list2cmdline([sys.executable, str(Path(__file__).resolve())])
+                winreg.SetValueEx(key, value_name, 0, winreg.REG_SZ, command)
+            else:
+                try:
+                    winreg.DeleteValue(key, value_name)
+                except FileNotFoundError:
+                    pass
 
     # ── Хоткей ───────────────────────────────────────────────────────────────
     def on_hotkey(self) -> None:
@@ -558,7 +1191,7 @@ class ContextAIApp:
         self._js(f"window.onContext && window.onContext({json.dumps(ctx_dict)})")
 
     # ── Отправка сообщения ───────────────────────────────────────────────────
-    def send_message(self, text: str, context_chips: list) -> None:
+    def send_message(self, text: str, context_chips: list, deep_thinking: bool | None = None) -> None:
         """Запускаем агентный цикл в отдельном потоке."""
         if not text.strip():
             return
@@ -568,7 +1201,29 @@ class ContextAIApp:
 
         self._js("window.onGenerationStart && window.onGenerationStart()")
 
-        agent = agent_module.Agent(self.cfg)
+        active_context_paths: list[str] = []
+        for chip in (context_chips or []):
+            if isinstance(chip, dict):
+                c_items = chip.get("items", [])
+            elif hasattr(chip, "items"):
+                c_items = getattr(chip, "items", [])
+            else:
+                c_items = []
+            for item in c_items:
+                if isinstance(item, str):
+                    active_context_paths.append(item)
+                elif isinstance(item, dict) and "path" in item:
+                    active_context_paths.append(str(item["path"]))
+        for c in self.context_chips.values():
+            for item in getattr(c, "items", []):
+                if isinstance(item, str) and item not in active_context_paths:
+                    active_context_paths.append(item)
+
+        agent_cfg = dict(self.cfg)
+        agent_cfg["active_context_paths"] = active_context_paths
+        if deep_thinking is not None:
+            agent_cfg["deep_thinking"] = bool(deep_thinking)
+        agent = agent_module.Agent(agent_cfg)
         self.current_agent = agent
 
         token_buffer = []
@@ -589,6 +1244,9 @@ class ContextAIApp:
             self._js(f"window.onThink && window.onThink({safe})")
 
         def on_tool_call(name: str, args: dict) -> dict:
+            if name.startswith(("skill_", "mcp_")):
+                import extensions
+                return extensions.execute_extension_tool(name, args)
             # Подтверждение через JS showConfirm
             fn_info = tools_module._REGISTRY.get(name)
             needs_confirm = fn_info[1] if fn_info else False
@@ -607,7 +1265,7 @@ class ContextAIApp:
                             safe_msg = json.dumps(msg, ensure_ascii=False)
                             self._js(
                                 f"window.showConfirm({safe_msg}).then("
-                                f"  r => window.pywebview.api._confirm_result(r)"
+                                f"  r => window.pywebview.api.confirm_action(r)"
                                 f")"
                             )
                         except Exception:
@@ -618,10 +1276,15 @@ class ContextAIApp:
                     self._pending_confirm_event = done
                     self._pending_confirm_result = result_holder
                     _ask()
-                    done.wait(timeout=60)
+                    if not done.wait(timeout=120):
+                        logger.error("Истекло время ожидания подтверждения инструмента %s", name)
+                        return False
                     return bool(result_holder[0])
 
-            return tools_module.execute_tool(name, args, self.cfg, confirm_cb)
+            result = tools_module.execute_tool(name, args, agent_cfg, confirm_cb)
+            if name == "install_extension_from_library" and result.get("ok"):
+                self._js("window.refreshSettings && window.refreshSettings()")
+            return result
 
         def on_done(stats: dict):
             # Флашим оставшиеся токены
@@ -656,49 +1319,138 @@ class ContextAIApp:
             self._pending_confirm_event.set()
 
     def _build_messages(self, text: str, chips: list) -> list[dict]:
-        """Строим список сообщений для Ollama."""
-        messages = []
+        """Строим нативное для Ollama сообщение, включая выбранные изображения."""
+        ctx_blocks: list[str] = []
+        image_payloads: list[str] = []
+        image_names: list[str] = []
+        image_errors: list[str] = []
+        selected_folders: list[str] = []
+        image_extensions = {".avif", ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
+        max_side = self.cfg.get("image_max_side", 1280)
 
-        # Системный промпт
-        sys_prompt = self.cfg.get("system_prompt", cfg_module.DEFAULT_CONFIG["system_prompt"])
-        messages.append({"role": "system", "content": sys_prompt})
-
-        # Блок контекста
-        ctx_blocks = []
         for chip in chips:
-            if isinstance(chip, dict) and chip.get("type") != "none":
-                info = context_module.ContextInfo(
-                    type=chip.get("type", "none"),
-                    summary=chip.get("summary", ""),
-                    items=chip.get("items", []),
-                )
-                block = context_module.context_to_prompt_block(info)
-                if block:
-                    ctx_blocks.append(block)
+            if isinstance(chip, context_module.ContextInfo):
+                chip = {
+                    "type": chip.type, "summary": chip.summary, "items": chip.items,
+                    "truncated": chip.truncated, "screenshot_b64": chip.screenshot_b64,
+                    "window_title": chip.window_title, "process_name": chip.process_name,
+                }
+            if not isinstance(chip, dict) or chip.get("type") == "none":
+                continue
+            chip_type = chip.get("type", "none")
+            items = chip.get("items", [])
+            if chip_type == "files":
+                regular_files = []
+                for item in items:
+                    path = str(item)
+                    try:
+                        if Path(path).is_dir():
+                            selected_folders.append(str(Path(path).resolve()))
+                    except OSError:
+                        pass
+                    if Path(path).suffix.lower() not in image_extensions:
+                        regular_files.append(item)
+                        continue
+                    if len(image_payloads) >= 8:
+                        image_errors.append(f"{Path(path).name}: можно приложить не более 8 изображений")
+                        continue
+                    try:
+                        image_payloads.append(_encode_image_for_ollama(path, max_side))
+                        image_names.append(Path(path).name)
+                    except Exception as exc:
+                        logger.warning("Не удалось подготовить изображение %s: %s", path, exc)
+                        image_errors.append(f"{Path(path).name}: {exc}")
+                if regular_files:
+                    info = context_module.ContextInfo(type="files", summary=chip.get("summary", ""), items=regular_files)
+                    block = context_module.context_to_prompt_block(info)
+                    if block:
+                        ctx_blocks.append(block)
+                continue
 
-        user_content: Any = text
-        if ctx_blocks:
-            context_str = "\n\n".join(ctx_blocks)
-            user_content = f"{context_str}\n\n{text}"
+            info = context_module.ContextInfo(
+                type=chip_type,
+                summary=chip.get("summary", ""),
+                items=items,
+            )
+            block = context_module.context_to_prompt_block(info)
+            if block:
+                ctx_blocks.append(block)
 
-        # Если есть скриншот — добавляем изображение
-        screenshot_chip = next(
-            (c for c in chips if isinstance(c, dict) and c.get("type") == "screenshot"),
-            None
+            if chip_type == "screenshot":
+                ctx_info = self.context_chips.get(chip.get("id"))
+                screenshot_b64 = getattr(ctx_info, "screenshot_b64", None)
+                if screenshot_b64:
+                    image_payloads.append(screenshot_b64)
+                    image_names.append("снимок экрана")
+
+        content_parts = []
+        if image_names:
+            names = ", ".join(image_names)
+            content_parts.append(
+                f"Прикреплённые изображения ({names}) переданы модели как визуальные данные. "
+                "Проанализируй само изображение; не ищи его в файловой системе и не читай как текст."
+            )
+        if image_errors:
+            content_parts.append("Не удалось открыть некоторые изображения: " + "; ".join(image_errors))
+        content_parts.extend(ctx_blocks)
+        content_parts.append(text)
+
+        import extension_library
+        sys_prompt = extension_library.append_prompt_skills(
+            self.cfg.get("system_prompt", cfg_module.DEFAULT_CONFIG["system_prompt"]), self.cfg
         )
-        if screenshot_chip:
-            chip_id = screenshot_chip.get("id")
-            ctx_info = self.context_chips.get(chip_id)
-            if ctx_info and hasattr(ctx_info, "screenshot_b64") and ctx_info.screenshot_b64:
-                user_content = [
-                    {"type": "text", "text": str(user_content)},
-                    {"type": "image_url", "image_url": {
-                        "url": f"data:image/png;base64,{ctx_info.screenshot_b64}"
-                    }},
-                ]
+        if image_payloads:
+            sys_prompt += (
+                " Если в сообщении приложены изображения, анализируй их визуально по вложенным данным; "
+                "не используй файловые инструменты для поиска или чтения этих изображений."
+            )
+        if selected_folders:
+            folder_list = "\n".join(selected_folders)
+            sys_prompt += (
+                f"\n\nПользователь явно выбрал для работы следующие папки:\n{folder_list}\n"
+                "Чтение, перечисление и анализ содержимого этих папок и их файлов полностью разрешены "
+                "(используй данные из блока контекста или инструменты чтения: list_dir, file_info, search_files, read_text_file). "
+                "Отвечай на вопросы о файлах и содержимом папки прямо и информативно. "
+            )
+            if self.cfg.get("tools_modify_enabled", False):
+                sys_prompt += (
+                    "Инструменты изменения файлов (сортировка, перемещение, удаление) включены. "
+                    "Если пользователь явно просит разложить/отсортировать файлы выбранной папки, вызови sort_files_by_type; "
+                    "не утверждай, что файлы перемещены, пока инструмент не вернёт успех."
+                )
+            else:
+                sys_prompt += (
+                    "Инструменты чтения работают в полном объёме. Однако операции модификации файлов (сортировка, "
+                    "перемещение, удаление) сейчас выключены в настройках безопасности. "
+                    "Если пользователь попросит изменить, переместить, удалить или рассортировать файлы, вежливо "
+                    "объясни, что для изменения файлов требуется включить «Разрешить инструменты изменения файлов» "
+                    "в разделе «Безопасность»."
+                )
 
-        messages.append({"role": "user", "content": user_content})
-        return messages
+        user_message: dict[str, Any] = {
+            "role": "user",
+            "content": "\n\n".join(part for part in content_parts if part),
+        }
+        # Explicit folder-sorting requests should not depend on small local
+        # models deciding to emit a native Ollama tool call.
+        normalized_request = text.casefold()
+        if selected_folders and any(word in normalized_request for word in ("сортир", "рассорт", "разлож")):
+            per_file = any(word in normalized_request for word in ("кажд", "отдельн"))
+            create_summary = any(word in normalized_request for word in (
+                "самер", "саммари", "summary", "сводк", "описан",
+            ))
+            user_message["contextai_action"] = {
+                "name": "sort_files_by_type",
+                "path": selected_folders[0],
+                "per_file": per_file,
+                "create_summary": create_summary,
+            }
+        if image_payloads:
+            user_message["images"] = image_payloads
+        return [
+            {"role": "system", "content": sys_prompt},
+            user_message,
+        ]
 
     # ── Буфер/вставка ────────────────────────────────────────────────────────
     def paste_to_source_window(self, text: str) -> None:
@@ -756,7 +1508,15 @@ class ContextAIApp:
     # ── Установка ─────────────────────────────────────────────────────────────
     def run_setup(self) -> None:
         """Запускает сценарий установки в фоновом потоке."""
+        _last_js_time = 0.0
+
         def progress(state: om.SetupState):
+            nonlocal _last_js_time
+            now = time.monotonic()
+            if not (state.done or state.error) and (now - _last_js_time < 0.12):
+                return
+            _last_js_time = now
+
             data = {
                 "steps": state.steps,
                 "done": state.done,
@@ -767,7 +1527,9 @@ class ContextAIApp:
 
         def done(cfg: dict):
             self.cfg.update(cfg)
+            self.needs_setup = False
             logger.info("Установка завершена")
+            self.flush_pending_paths()
 
         def error(msg: str):
             logger.error("Ошибка установки: %s", msg)
@@ -786,6 +1548,12 @@ class ContextAIApp:
     def quit(self) -> None:
         """Завершаем приложение: останавливаем Ollama, трей, окно."""
         logger.info("Завершение работы…")
+        self._quitting = True
+        try:
+            import extensions
+            extensions.shutdown_extensions()
+        except Exception:
+            logger.exception("Ошибка закрытия расширений")
         om.stop_server()
         if self.hotkey_thread:
             self.hotkey_thread.stop()
@@ -856,7 +1624,8 @@ def cli_no_ui(cfg: dict) -> None:
     except ImportError:
         pass
     print("ContextAI — консольный чат. Ctrl+C для выхода.")
-    messages = [{"role": "system", "content": cfg.get("system_prompt", "")}]
+    import extension_library
+    messages = [{"role": "system", "content": extension_library.append_prompt_skills(cfg.get("system_prompt", ""), cfg)}]
     agent = agent_module.Agent(cfg)
 
     while True:
@@ -870,7 +1639,16 @@ def cli_no_ui(cfg: dict) -> None:
 
         def on_token(t): print(t, end="", flush=True)
         def on_think(t): print(f"\033[90m[думаю: {t}]\033[0m", end="", flush=True)
-        def on_tool_call(n, a): return {"ok": True, "data": "mock"}
+        def on_tool_call(name, arguments):
+            if name.startswith(("skill_", "mcp_")):
+                import extensions
+                return extensions.execute_extension_tool(name, arguments)
+            fn_info = tools_module._REGISTRY.get(name)
+            needs_confirm = bool(fn_info and (fn_info[1] or fn_info[2]))
+            def confirm(message):
+                answer = input(f"{message}\nРазрешить? [y/N]: ").strip().lower()
+                return answer in ("y", "yes", "д", "да")
+            return tools_module.execute_tool(name, arguments, cfg, confirm if needs_confirm else None)
         def on_done(s): print(f"\n[{s.get('iterations', 0)} итер.]")
         def on_error(m): print(f"\nОшибка: {m}")
 
@@ -890,14 +1668,24 @@ def cli_setup_only(cfg: dict) -> bool:
 # ─── Точка входа ─────────────────────────────────────────────────────────────
 
 def main() -> int:
+    try:
+        from context import init_dpi_awareness
+        init_dpi_awareness()
+    except Exception:
+        pass
+
     parser = argparse.ArgumentParser(description="ContextAI")
     parser.add_argument("--selftest", action="store_true")
     parser.add_argument("--setup-only", action="store_true")
     parser.add_argument("--hardware", action="store_true")
     parser.add_argument("--no-ui", action="store_true")
+    parser.add_argument("--doctor", action="store_true", help="Диагностика окружения Python и зависимостей")
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("paths", nargs="*", help="Файлы или папки для контекста")
     args = parser.parse_args()
+
+    if args.doctor:
+        return env_check.run_doctor()
 
     setup_logging(args.debug)
     logger.info("ContextAI запускается")
@@ -931,7 +1719,7 @@ def main() -> int:
         logger.info("Уже запущен — сигнализируем первому экземпляру")
         return 0
 
-    app = ContextAIApp(cfg, debug=args.debug)
+    app = ContextAIApp(cfg, debug=args.debug, initial_paths=args.paths)
 
     # Проверяем нужен ли setup
     port = cfg.get("ollama_port", 11434)
@@ -940,23 +1728,51 @@ def main() -> int:
     has_model = om.model_exists(cfg.get("model", "qwen3-vl:2b"), port) if has_server else False
     app.needs_setup = not (has_server and has_model)
 
-    # Создаём трей
+    # Запускаем хоткей
+    app.hotkey_thread = HotkeyThread(app)
+    app.hotkey_thread.start()
+    if not app.hotkey_thread.registration_ready.wait(timeout=5.0):
+        app.hotkey_registered = False
+        app.hotkey_error = "Обработчик горячей клавиши не ответил за 5 секунд."
+        logger.error(app.hotkey_error)
+
+    # Создаем трей после получения результата регистрации хоткея.
     setup_tray(app)
 
     # Фоновый наблюдатель флага второго экземпляра
     threading.Thread(target=_watch_show_flag, args=(app,), daemon=True).start()
 
-    # Запускаем хоткей
-    app.hotkey_thread = HotkeyThread(app)
-    app.hotkey_thread.start()
+    # Если хоткей не удалось зарегистрировать, показываем окно и уведомляем пользователя
+    if not app.hotkey_registered:
+        def _notify_hotkey_failed():
+            time.sleep(0.6)
+            app.show_window()
+            safe_err = json.dumps(
+                f"{app.hotkey_error or 'Не удалось зарегистрировать горячую клавишу.'} "
+                "Окно открыто; используйте иконку ContextAI в системном трее.",
+                ensure_ascii=False,
+            )
+            app._js(f"window.showToast && window.showToast({safe_err})")
+        threading.Thread(target=_notify_hotkey_failed, daemon=True).start()
 
     # Создаём и запускаем окно
     app.create_window()
+
+    # Загружаем только скилы с совпадающим подтверждённым хешем; MCP
+    # запускаются отдельно, чтобы медленный сервер не задерживал показ окна.
+    def _load_extensions():
+        try:
+            import extensions
+            extensions.load_configured_extensions(cfg, cfg_module.SKILLS_DIR)
+        except Exception:
+            logger.exception("Ошибка восстановления расширений")
+    threading.Thread(target=_load_extensions, daemon=True, name="load-extensions").start()
 
     if app.needs_setup:
         # Запускаем установку после инициализации UI
         def _delayed_setup():
             time.sleep(0.5)  # Ждём готовности webview
+            app.show_window()
             app.run_setup()
         threading.Thread(target=_delayed_setup, daemon=True).start()
 
@@ -971,11 +1787,18 @@ def main() -> int:
         if args.paths:
             def _delayed_paths():
                 time.sleep(0.8)
-                app.show_with_paths(args.paths)
+                app.flush_pending_paths()
             threading.Thread(target=_delayed_paths, daemon=True).start()
 
     # Запуск pywebview (блокирующий вызов)
-    webview.start(debug=args.debug)
+    try:
+        webview.start(debug=args.debug)
+    except Exception as exc:
+        err_msg = f"Критическая ошибка запуска интерфейса (pywebview/WebView2): {exc}"
+        logger.critical(err_msg, exc_info=True)
+        env_check.log_startup_error(cfg_module.LOG_DIR, err_msg)
+        env_check.show_fatal_error_dialog("Ошибка запуска ContextAI", err_msg)
+        return 1
 
     # Cleanup
     om.stop_server()

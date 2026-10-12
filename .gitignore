@@ -16,6 +16,7 @@ data/history.db
 data/models/
 runtime/
 *.flag
+*.backup.json
 
 # Editor
 .vscode/

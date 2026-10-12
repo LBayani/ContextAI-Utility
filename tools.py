@@ -6,10 +6,12 @@ tools.py — встроенные инструменты агента.
 from __future__ import annotations
 
 import logging
+import json
 import os
 import re
 from pathlib import Path
 from typing import Any, Callable
+import subprocess
 
 import send2trash
 
@@ -33,7 +35,7 @@ class PathDeniedError(Exception):
 
 
 def check_path(path: str, whitelist: list[str] | None = None) -> Path:
-    """
+    r"""
     Проверяет путь:
     1. Нормализует (os.path.realpath, раскрывает .. и симлинки).
     2. Запрещает UNC (\\server\share) и device paths (\\?\, \\.\).
@@ -55,16 +57,44 @@ def check_path(path: str, whitelist: list[str] | None = None) -> Path:
 
     # Проверка белого списка
     if whitelist:
-        allowed = any(
-            normalized_str.startswith(str(Path(os.path.realpath(w))).lower())
-            for w in whitelist
-        )
+        def _is_allowed(target: Path, allowed_root: str) -> bool:
+            try:
+                base = Path(os.path.realpath(allowed_root))
+                return target == base or target.is_relative_to(base)
+            except Exception:
+                return False
+
+        allowed = any(_is_allowed(normalized, w) for w in whitelist)
         if not allowed:
             raise PathDeniedError(
                 f"Путь {normalized} не входит в разрешённый список."
             )
 
     return normalized
+
+
+def get_effective_whitelist(cfg_ref: dict | None) -> list[str] | None:
+    """
+    Возвращает объединённый список разрешённых путей:
+    1. Настроенный пользователем белый список (whitelist_roots).
+    2. Пути, явно выбранные пользователем в активном контексте (active_context_paths).
+    """
+    if not cfg_ref:
+        return None
+    wl = cfg_ref.get("whitelist_roots")
+    active_paths = cfg_ref.get("active_context_paths") or []
+    if not wl and not active_paths:
+        return None
+    combined: list[str] = list(wl) if wl else []
+    for p in active_paths:
+        try:
+            resolved_p = str(Path(os.path.realpath(p)))
+            if resolved_p not in combined:
+                combined.append(resolved_p)
+        except Exception:
+            if str(p) not in combined:
+                combined.append(str(p))
+    return combined
 
 
 # ─── Реестр инструментов ─────────────────────────────────────────────────────
@@ -84,15 +114,20 @@ def register(name: str, needs_confirm: bool = False, destructive: bool = False):
 def get_schema() -> list[dict]:
     """Возвращает схемы всех зарегистрированных инструментов для Ollama."""
     import inspect
+    from typing import get_origin, get_type_hints
     schemas = []
     for name, (fn, _, _) in _REGISTRY.items():
         sig = inspect.signature(fn)
+        try:
+            type_hints = get_type_hints(fn)
+        except Exception:
+            type_hints = {}
         props = {}
         required = []
         for param_name, param in sig.parameters.items():
             if param_name in ("cfg_ref",):
                 continue
-            ann = param.annotation
+            ann = type_hints.get(param_name, param.annotation)
             if ann == inspect.Parameter.empty:
                 ptype = "string"
             elif ann == int:
@@ -101,8 +136,10 @@ def get_schema() -> list[dict]:
                 ptype = "number"
             elif ann == bool:
                 ptype = "boolean"
-            elif ann == list:
+            elif ann == list or get_origin(ann) is list:
                 ptype = "array"
+            elif ann == dict or get_origin(ann) is dict:
+                ptype = "object"
             else:
                 ptype = "string"
             props[param_name] = {"type": ptype}
@@ -137,10 +174,44 @@ class ToolResult:
 
 # ─── Встроенные инструменты ──────────────────────────────────────────────────
 
+@register("search_extension_library")
+def search_extension_library(query: str, cfg_ref: dict | None = None) -> ToolResult:
+    """Ищет установочные SKILL.md и MCP-серверы в библиотеке резервных копий. Для установки сначала найди нужный элемент, затем вызови install_extension_from_library с его id."""
+    try:
+        import extension_library
+        items = extension_library.search_library(query, cfg_ref or {})
+        if not items:
+            return ToolResult(True, "Ничего не найдено. Проверь запрос или папку библиотеки в настройках.")
+        return ToolResult(True, items)
+    except Exception as exc:
+        return ToolResult(False, str(exc))
+
+
+@register("install_extension_from_library", needs_confirm=True)
+def install_extension_from_library(asset_id: str, cfg_ref: dict | None = None) -> ToolResult:
+    """Добавляет найденный скил или MCP из библиотеки ContextAI для будущего использования. Устанавливай только по явной просьбе пользователя и передавай id из результата search_extension_library."""
+    try:
+        import extension_library
+        # Resolve by the exact opaque id returned during search.
+        item = extension_library.describe_asset(asset_id, cfg_ref or {})
+        if not item:
+            return ToolResult(False, "Элемент не найден. Сначала найди его через search_extension_library.")
+        fingerprint = extension_library.fingerprint_asset(item)
+        if item["kind"] == "skill":
+            message = (f"Добавить скил «{item['name']}» в инструкции ContextAI?\n"
+                       "Он будет читаться моделью в следующих запросах. Проверьте источник перед подтверждением.")
+        else:
+            message = (f"Подключить MCP-сервер «{item['name']}» из резервной копии?\n"
+                       f"Команда/адрес: {item.get('command_preview', 'не указан')}\n"
+                       "Сервер сможет запускать указанную программу и передаст свои инструменты модели. Секреты окружения не показываются.")
+        return ToolResult(True, {"asset_id": asset_id, "sha256": fingerprint}, needs_confirm=True, confirm_message=message)
+    except Exception as exc:
+        return ToolResult(False, str(exc))
+
 @register("list_dir")
 def list_dir(path: str, cfg_ref: dict | None = None) -> ToolResult:
     """Перечисляет файлы и папки в указанной директории."""
-    wl = (cfg_ref or {}).get("whitelist_roots")
+    wl = get_effective_whitelist(cfg_ref)
     try:
         p = check_path(path, wl)
         if not p.is_dir():
@@ -162,11 +233,13 @@ def list_dir(path: str, cfg_ref: dict | None = None) -> ToolResult:
 def read_text_file(path: str, max_chars: int = 8000,
                    cfg_ref: dict | None = None) -> ToolResult:
     """Читает содержимое текстового файла (до max_chars символов)."""
-    wl = (cfg_ref or {}).get("whitelist_roots")
+    wl = get_effective_whitelist(cfg_ref)
     try:
         p = check_path(path, wl)
         if not p.is_file():
             return ToolResult(False, f"Файл не найден: {p}")
+        if p.suffix.lower() in {".avif", ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}:
+            return ToolResult(False, "Это файл изображения. Передайте его в контекст и задайте визуальный вопрос; не читайте изображение как текст.")
         text = p.read_text(encoding="utf-8", errors="replace")
         truncated = len(text) > max_chars
         return ToolResult(True, {
@@ -184,7 +257,7 @@ def read_text_file(path: str, max_chars: int = 8000,
 @register("file_info")
 def file_info(path: str, cfg_ref: dict | None = None) -> ToolResult:
     """Возвращает метаданные файла или папки."""
-    wl = (cfg_ref or {}).get("whitelist_roots")
+    wl = get_effective_whitelist(cfg_ref)
     try:
         p = check_path(path, wl)
         stat = p.stat()
@@ -206,7 +279,7 @@ def file_info(path: str, cfg_ref: dict | None = None) -> ToolResult:
 def search_files(root: str, pattern: str,
                  cfg_ref: dict | None = None) -> ToolResult:
     """Ищет файлы по glob-паттерну в указанной директории."""
-    wl = (cfg_ref or {}).get("whitelist_roots")
+    wl = get_effective_whitelist(cfg_ref)
     try:
         r = check_path(root, wl)
         if not r.is_dir():
@@ -219,19 +292,137 @@ def search_files(root: str, pattern: str,
         return ToolResult(False, str(exc))
 
 
+_FILE_CATEGORIES = {
+    "Изображения": {".avif", ".bmp", ".gif", ".heic", ".jpeg", ".jpg", ".png", ".psd", ".raw", ".svg", ".tif", ".tiff", ".webp"},
+    "Документы": {".doc", ".docx", ".odt", ".pdf", ".rtf", ".txt"},
+    "Таблицы": {".csv", ".ods", ".xls", ".xlsm", ".xlsx"},
+    "Презентации": {".key", ".odp", ".ppt", ".pptx"},
+    "Видео": {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".webm"},
+    "Аудио": {".aac", ".flac", ".m4a", ".mp3", ".ogg", ".wav", ".wma"},
+    "Архивы": {".7z", ".bz2", ".gz", ".rar", ".tar", ".zip"},
+    "Программы": {".apk", ".appx", ".bat", ".exe", ".msi", ".ps1", ".sh"},
+}
+
+
+def _file_category(path: Path) -> str:
+    suffix = path.suffix.lower()
+    return next((name for name, extensions in _FILE_CATEGORIES.items() if suffix in extensions), "Другие файлы")
+
+
+def _available_destination(folder: Path, filename: str, reserved: set[str]) -> Path:
+    candidate = folder / filename
+    stem, suffix = candidate.stem, candidate.suffix
+    index = 2
+    while candidate.exists() or str(candidate).casefold() in reserved:
+        candidate = folder / f"{stem} ({index}){suffix}"
+        index += 1
+    reserved.add(str(candidate).casefold())
+    return candidate
+
+
+def _available_file_folder(root: Path, folder_name: str, reserved: set[str]) -> Path:
+    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", folder_name).strip(" .") or "Файл"
+    candidate = root / safe_name
+    index = 2
+    while candidate.exists() or str(candidate).casefold() in reserved:
+        candidate = root / f"{safe_name} ({index})"
+        index += 1
+    reserved.add(str(candidate).casefold())
+    return candidate
+
+
+@register("sort_files_by_type", needs_confirm=True)
+def sort_files_by_type(path: str, per_file: bool = False, create_summary: bool = False,
+                       cfg_ref: dict | None = None) -> ToolResult:
+    """Планирует сортировку файлов по типам или в отдельную папку на каждый файл; при необходимости создаёт Markdown-сводку. Ничего не меняет до подтверждения."""
+    app_cfg = cfg_ref or {}
+    if not app_cfg.get("tools_modify_enabled", False):
+        return ToolResult(False, "Изменение файлов выключено. Включите «Разрешить инструменты изменения файлов» в настройках.")
+    try:
+        root = check_path(path, get_effective_whitelist(app_cfg))
+        if not root.is_dir():
+            return ToolResult(False, f"Не директория: {root}")
+        plan = []
+        reserved: set[str] = set()
+        reserved_folders: set[str] = set()
+        for source in sorted(root.iterdir(), key=lambda item: item.name.casefold()):
+            if not source.is_file() or source.name.startswith("."):
+                continue
+            category = _file_category(source)
+            if per_file:
+                destination_dir = _available_file_folder(root, source.stem, reserved_folders)
+            else:
+                destination_dir = root / category
+            destination = _available_destination(destination_dir, source.name, reserved)
+            stat = source.stat()
+            plan.append({
+                "src": str(source), "dst": str(destination), "category": category,
+                "size": stat.st_size, "extension": source.suffix.lower() or "без расширения",
+            })
+        if not plan:
+            return ToolResult(True, "В выбранной папке нет файлов верхнего уровня для сортировки.")
+        summary = [
+            f"{Path(item['src']).name} → {Path(item['dst']).parent.name}/{Path(item['dst']).name}"
+            for item in plan[:20]
+        ]
+        if len(plan) > 20:
+            summary.append(f"… и ещё {len(plan) - 20} файл(ов)")
+        report_path = _available_destination(root, "Сводка файлов.md", reserved) if create_summary else None
+        report_content = ""
+        if report_path:
+            lines = ["# Сводка файлов", "", f"Файлов обработано: {len(plan)}", ""]
+            for index, item in enumerate(plan, 1):
+                source = Path(item["src"])
+                folder = Path(item["dst"]).parent.name
+                safe_name = source.name.replace("`", "\\`")
+                safe_folder = folder.replace("`", "\\`")
+                lines.extend([
+                    f"## {index}. `{safe_name}`",
+                    f"- Тип: {item['category']}",
+                    f"- Расширение: {item['extension']}",
+                    f"- Размер: {item['size']} байт",
+                    f"- Папка: `{safe_folder}`",
+                    "",
+                ])
+            report_content = "\n".join(lines)
+            summary.append(f"Создать сводку: {report_path.name}")
+        return ToolResult(
+            True,
+            {
+                "root": str(root), "actions": plan, "per_file": bool(per_file),
+                "summary_path": str(report_path) if report_path else None,
+                "summary_content": report_content,
+            },
+            needs_confirm=True,
+            confirm_message=(
+                f"Разложить {len(plan)} файл(ов) "
+                f"{'в отдельные папки' if per_file else 'по папкам категорий'} в «{root}»?\n\n"
+                + "\n".join(summary)
+            ),
+        )
+    except PathDeniedError as exc:
+        return ToolResult(False, str(exc))
+    except Exception as exc:
+        logger.error("sort_files_by_type error: %s", exc)
+        return ToolResult(False, str(exc))
+
+
 @register("move_file", needs_confirm=True)
 def move_file(src: str, dst: str, cfg_ref: dict | None = None) -> ToolResult:
     """Перемещает или переименовывает файл/папку."""
     app_cfg = cfg_ref or {}
     if not app_cfg.get("tools_modify_enabled", False):
         return ToolResult(False, "Инструменты изменения файлов отключены в настройках.")
-    wl = app_cfg.get("whitelist_roots")
+    wl = get_effective_whitelist(app_cfg)
     try:
         s = check_path(src, wl)
         d = check_path(dst, wl)
-        import shutil
-        shutil.move(str(s), str(d))
-        return ToolResult(True, f"Перемещено: {s} → {d}")
+        if not s.exists():
+            return ToolResult(False, f"Источник не найден: {s}")
+        if d.exists():
+            return ToolResult(False, f"Целевой путь уже существует, файл не перезаписан: {d}")
+        return ToolResult(True, {"src": str(s), "dst": str(d)}, needs_confirm=True,
+                          confirm_message=f"Переместить файл?\n{s}\n→ {d}")
     except PathDeniedError as exc:
         return ToolResult(False, str(exc))
     except Exception as exc:
@@ -245,7 +436,7 @@ def delete_to_recycle_bin(paths: list, cfg_ref: dict | None = None) -> ToolResul
     app_cfg = cfg_ref or {}
     if not app_cfg.get("tools_modify_enabled", False):
         return ToolResult(False, "Инструменты изменения файлов отключены в настройках.")
-    wl = app_cfg.get("whitelist_roots")
+    wl = get_effective_whitelist(app_cfg)
     checked = []
     for p in paths:
         try:
@@ -261,12 +452,18 @@ def delete_to_recycle_bin(paths: list, cfg_ref: dict | None = None) -> ToolResul
 @register("open_path", needs_confirm=True)
 def open_path(path: str, cfg_ref: dict | None = None) -> ToolResult:
     """Открывает файл или папку в стандартном приложении Windows."""
-    wl = (cfg_ref or {}).get("whitelist_roots")
+    wl = get_effective_whitelist(cfg_ref)
     try:
         p = check_path(path, wl)
-        import subprocess
-        subprocess.Popen(["explorer", str(p)], shell=False)
-        return ToolResult(True, f"Открыто: {p}")
+        if not p.exists():
+            return ToolResult(False, f"Путь не найден: {p}")
+        target_kind = "папку" if p.is_dir() else "файл"
+        return ToolResult(
+            True,
+            {"path": str(p)},
+            needs_confirm=True,
+            confirm_message=f"Открыть {target_kind} в Windows?\n{p}",
+        )
     except PathDeniedError as exc:
         return ToolResult(False, str(exc))
     except Exception as exc:
@@ -292,13 +489,37 @@ def execute_tool(
 
     # Валидируем аргументы (базово — проверяем типы через inspect)
     import inspect
+    from typing import get_type_hints
     sig = inspect.signature(fn)
+    try:
+        type_hints = get_type_hints(fn)
+    except Exception:
+        type_hints = {}
     validated = {}
     for param_name, param in sig.parameters.items():
         if param_name == "cfg_ref":
             continue
         if param_name in arguments:
-            validated[param_name] = arguments[param_name]
+            value = arguments[param_name]
+            annotation = type_hints.get(param_name, param.annotation)
+            expected_type = annotation if annotation in (str, int, float, bool, list, dict) else type(param.default) if param.default is not inspect.Parameter.empty and param.default is not None else None
+            try:
+                if expected_type is int and isinstance(value, str):
+                    value = int(value)
+                elif expected_type is float and isinstance(value, str):
+                    value = float(value)
+                elif expected_type is bool and isinstance(value, str):
+                    lowered = value.strip().lower()
+                    if lowered not in {"true", "false", "1", "0", "yes", "no"}:
+                        raise ValueError("ожидалось логическое значение")
+                    value = lowered in {"true", "1", "yes"}
+                elif expected_type in (list, dict) and isinstance(value, str):
+                    value = json.loads(value)
+                if expected_type and not isinstance(value, expected_type):
+                    raise ValueError(f"ожидался тип {expected_type.__name__}")
+                validated[param_name] = value
+            except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                return {"ok": False, "data": f"Некорректный аргумент {param_name!r}: {exc}"}
         elif param.default == inspect.Parameter.empty:
             return {"ok": False, "data": f"Отсутствует обязательный аргумент: {param_name!r}"}
 
@@ -309,10 +530,31 @@ def execute_tool(
         return {"ok": False, "data": str(exc)}
 
     # Обрабатываем подтверждение
-    if result.needs_confirm and confirm_callback:
+    if result.needs_confirm:
+        if not confirm_callback:
+            return {
+                "ok": False,
+                "data": "Действие требует подтверждения пользователя, но обработчик подтверждения не предоставлен.",
+                "needs_confirm": True,
+                "confirm_message": result.confirm_message,
+            }
         if not confirm_callback(result.confirm_message):
             return {"ok": False, "data": "Действие отменено пользователем."}
-        # Выполняем реальное деструктивное действие после подтверждения
+
+        # Любые изменения и запуски выполняются только после подтверждения.
+        wl = get_effective_whitelist(app_cfg)
+        if name == "open_path":
+            try:
+                target_path = check_path(result.data["path"], wl)
+                if not target_path.exists():
+                    return {"ok": False, "data": f"Путь не найден: {target_path}"}
+                try:
+                    os.startfile(str(target_path))
+                except Exception:
+                    subprocess.Popen(["explorer", str(target_path)], shell=False)
+                return {"ok": True, "data": f"Открыто: {target_path}"}
+            except Exception as exc:
+                return {"ok": False, "data": f"Ошибка открытия: {exc}"}
         if name == "delete_to_recycle_bin":
             try:
                 for p in result.data["paths"]:
@@ -320,5 +562,85 @@ def execute_tool(
                 return {"ok": True, "data": f"Удалено в Корзину: {result.data['paths']}"}
             except Exception as exc:
                 return {"ok": False, "data": f"Ошибка удаления: {exc}"}
+        if name == "move_file":
+            try:
+                import shutil
+                src = check_path(result.data["src"], wl)
+                dst = check_path(result.data["dst"], wl)
+                if not src.exists() or dst.exists():
+                    return {"ok": False, "data": "Источник изменился или целевой путь уже занят; файл не перемещён."}
+                shutil.move(str(src), str(dst))
+                return {"ok": True, "data": f"Перемещено: {src} → {dst}"}
+            except Exception as exc:
+                return {"ok": False, "data": f"Ошибка перемещения: {exc}"}
+        if name == "sort_files_by_type":
+            import shutil
+            moved: list[tuple[Path, Path]] = []
+            created_dirs: set[Path] = set()
+            created_summary: Path | None = None
+            root = check_path(result.data["root"], wl)
+            try:
+                for action in result.data["actions"]:
+                    src = check_path(action["src"], wl)
+                    dst = check_path(action["dst"], wl)
+                    if src.parent != root or not src.is_file() or dst.parent.parent != root:
+                        raise ValueError("Состав папки изменился после подтверждения; сортировка остановлена.")
+                    if result.data.get("per_file") and dst.parent.exists():
+                        raise ValueError(f"Папка назначения уже появилась: {dst.parent}")
+                    if dst.exists():
+                        dst = _available_destination(dst.parent, dst.name, set())
+                    if not dst.parent.exists():
+                        dst.parent.mkdir()
+                        created_dirs.add(dst.parent)
+                    shutil.move(str(src), str(dst))
+                    moved.append((src, dst))
+                summary_path = result.data.get("summary_path")
+                if summary_path:
+                    report = check_path(summary_path, wl)
+                    if report.parent != root or report.exists():
+                        raise ValueError("Путь для сводки изменился или уже занят.")
+                    with report.open("x", encoding="utf-8", newline="\n") as report_file:
+                        created_summary = report
+                        report_file.write(result.data.get("summary_content", ""))
+                message = f"Разложено файлов: {len(moved)}."
+                if result.data.get("per_file"):
+                    message += " Для каждого файла создана отдельная папка."
+                else:
+                    message += " Файлы разложены по папкам категорий."
+                if created_summary:
+                    message += f" Создана сводка «{created_summary.name}» (имена, типы и размеры файлов)."
+                return {"ok": True, "data": f"{message} Папка: {root}."}
+            except Exception as exc:
+                rollback_errors = []
+                if created_summary:
+                    try:
+                        created_summary.unlink(missing_ok=True)
+                    except Exception as rollback_exc:
+                        rollback_errors.append(str(rollback_exc))
+                for src, dst in reversed(moved):
+                    try:
+                        if dst.exists() and not src.exists():
+                            shutil.move(str(dst), str(src))
+                    except Exception as rollback_exc:
+                        rollback_errors.append(str(rollback_exc))
+                for folder in sorted(created_dirs, key=lambda item: len(item.parts), reverse=True):
+                    try:
+                        folder.rmdir()
+                    except OSError:
+                        pass
+                suffix = f" Откат выполнен с ошибками: {'; '.join(rollback_errors)}" if rollback_errors else " Изменения отменены."
+                return {"ok": False, "data": f"Сортировка прервана: {exc}.{suffix}"}
+        if name == "install_extension_from_library":
+            try:
+                import extension_library
+                installed = extension_library.install_asset(
+                    result.data["asset_id"], app_cfg, result.data.get("sha256")
+                )
+                if installed["kind"] == "skill":
+                    return {"ok": True, "data": f"Скил «{installed['name']}» добавлен. Он будет доступен модели в следующих запросах."}
+                return {"ok": True, "data": f"MCP «{installed['name']}» подключён; инструментов доступно: {installed['tools']}."}
+            except Exception as exc:
+                logger.exception("Не удалось установить расширение из библиотеки")
+                return {"ok": False, "data": str(exc)}
 
     return result.to_dict()

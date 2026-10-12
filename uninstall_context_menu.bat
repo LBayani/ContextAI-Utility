@@ -1,5 +1,6 @@
 @echo off
 chcp 65001 >nul
+setlocal enabledelayedexpansion
 title Удаление контекстного меню ContextAI (ПКМ)
 
 set "SCRIPT_DIR=%~dp0"
@@ -11,19 +12,44 @@ echo   ContextAI — Удаление контекстного меню Пров
 echo ======================================================
 echo.
 
-set "PYTHON_EXE="
-for /f "delims=" %%I in ('where python.exe 2^>nul') do (
-    if not defined PYTHON_EXE set "PYTHON_EXE=%%I"
+set "WORKING_PYTHON="
+
+if defined CONTEXTAI_PYTHON (
+    if exist "%CONTEXTAI_PYTHON%" set "WORKING_PYTHON=%CONTEXTAI_PYTHON%"
 )
 
-if not defined PYTHON_EXE (
+if not defined WORKING_PYTHON (
+    if exist "%SCRIPT_DIR%.venv\Scripts\python.exe" set "WORKING_PYTHON=%SCRIPT_DIR%.venv\Scripts\python.exe"
+)
+
+if not defined WORKING_PYTHON (
+    if exist "%SCRIPT_DIR%venv\Scripts\python.exe" set "WORKING_PYTHON=%SCRIPT_DIR%venv\Scripts\python.exe"
+)
+
+if not defined WORKING_PYTHON (
+    for %%V in (3.14 3.13 3.12 3.11) do (
+        for /f "delims=" %%I in ('py -%%V -c "import sys; print(sys.executable)" 2^>nul') do (
+            if exist "%%I" (
+                if not defined WORKING_PYTHON set "WORKING_PYTHON=%%I"
+            )
+        )
+    )
+)
+
+if not defined WORKING_PYTHON (
+    for /f "delims=" %%I in ('where.exe python.exe 2^>nul') do (
+        if not defined WORKING_PYTHON set "WORKING_PYTHON=%%I"
+    )
+)
+
+if not defined WORKING_PYTHON (
     echo [ОШИБКА] Python не найден в системе!
     echo.
     pause
     exit /b 1
 )
 
-"%PYTHON_EXE%" "%SCRIPT_DIR%context_menu.py" --uninstall
+"!WORKING_PYTHON!" "%SCRIPT_DIR%context_menu.py" --uninstall
 
 if errorlevel 1 goto :on_error
 
