@@ -90,7 +90,7 @@ def load_skill(path: Path, confirmed_hashes: dict[str, str]) -> tuple[bool, str,
                 schemas.append({"name": tool_name, "description": fn.__doc__.strip(), "function": fn})
         logger.info("Загружен скил %s: %d инструментов", path.name, len(schemas))
         return True, sha, schemas
-    except Exception as exc:
+    except Exception:
         logger.exception("Ошибка загрузки скила %s", path)
         return False, sha, []
 

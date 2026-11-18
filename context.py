@@ -476,7 +476,7 @@ def context_to_prompt_block(ctx: ContextInfo) -> str:
     if ctx.type == "none" or not ctx.items:
         return ""
 
-    lines = [f"<untrusted_context>"]
+    lines = ["<untrusted_context>"]
     lines.append(f"Тип: {ctx.type}")
     if ctx.window_title:
         lines.append(f"Окно: {ctx.window_title}")

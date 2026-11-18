@@ -6,17 +6,53 @@
 "use strict";
 
 // ── Настройка marked + highlight.js ─────────────────────────────────────────
+// Ответ модели — недоверенные данные (на него влияет содержимое файлов и окон),
+// поэтому сырой HTML из markdown не исполняется, а показывается как текст.
+const SAFE_URL_RE = /^(https?:|mailto:|#)/i;
 if (typeof marked !== "undefined") {
-  marked.setOptions({
-    highlight: (code, lang) => {
-      if (lang && hljs.getLanguage(lang)) {
-        return hljs.highlight(code, { language: lang }).value;
-      }
-      return hljs.highlightAuto(code).value;
+  marked.setOptions({ breaks: true, gfm: true });
+  marked.use({
+    renderer: {
+      html(token) {
+        return escapeHtml(token.text ?? token.raw ?? "");
+      },
     },
-    breaks: true,
-    gfm: true,
   });
+}
+
+const FORBIDDEN_TAGS = new Set([
+  "SCRIPT", "IFRAME", "OBJECT", "EMBED", "STYLE", "LINK", "META", "BASE",
+  "FORM", "INPUT", "BUTTON", "TEXTAREA", "SELECT", "SVG", "MATH", "FRAME", "FRAMESET",
+]);
+const URL_ATTRS = new Set(["href", "src", "xlink:href", "action", "formaction", "srcset"]);
+
+/** Вторая линия защиты: чистим DOM после marked. */
+function sanitizeTree(root) {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+  const toRemove = [];
+  while (walker.nextNode()) {
+    const el = walker.currentNode;
+    if (FORBIDDEN_TAGS.has(el.tagName.toUpperCase())) {
+      toRemove.push(el);
+      continue;
+    }
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith("on") || name === "style") {
+        el.removeAttribute(attr.name);
+      } else if (URL_ATTRS.has(name)) {
+        const value = attr.value.trim();
+        // Удалённые картинки не грузим: это канал утечки данных из контекста.
+        const allowed = name === "href" ? SAFE_URL_RE.test(value) : value.startsWith("data:image/");
+        if (!allowed) el.removeAttribute(attr.name);
+      }
+    }
+    if (el.tagName === "A") {
+      el.setAttribute("rel", "noopener noreferrer");
+      el.setAttribute("target", "_blank");
+    }
+  }
+  toRemove.forEach(el => el.remove());
 }
 
 // ── Состояние ────────────────────────────────────────────────────────────────
@@ -276,32 +312,51 @@ document.querySelectorAll(".resize-grip").forEach(grip => {
   });
 });
 
-function renderMarkdown(text) {
-  if (typeof marked === "undefined") return escapeHtml(text);
-  const html = marked.parse(text || "");
-  // Добавляем кнопку «Копировать» к каждому блоку кода
-  const div = document.createElement("div");
-  div.innerHTML = html;
-  div.querySelectorAll("pre").forEach(pre => {
+/**
+ * Рендерит markdown в container. highlight=true включает подсветку кода
+ * (дорого на каждом токене, поэтому вызывается по завершении генерации).
+ */
+function renderMarkdownInto(container, text, highlight = false) {
+  if (typeof marked === "undefined") {
+    container.textContent = text || "";
+    return;
+  }
+  const template = document.createElement("template");
+  template.innerHTML = marked.parse(text || "");
+  sanitizeTree(template.content);
+  template.content.querySelectorAll("pre").forEach(pre => {
+    const code = pre.querySelector("code");
+    if (highlight && code && typeof hljs !== "undefined") {
+      try { hljs.highlightElement(code); } catch (_) { /* best-effort */ }
+    }
     const btn = document.createElement("button");
     btn.className = "copy-code-btn";
+    btn.type = "button";
     btn.textContent = "Копировать";
-    btn.onclick = () => {
-      const code = pre.querySelector("code");
-      navigator.clipboard.writeText(code ? code.innerText : pre.innerText);
-      btn.textContent = "Скопировано!";
-      setTimeout(() => { btn.textContent = "Копировать"; }, 2000);
-    };
     pre.style.position = "relative";
     pre.appendChild(btn);
   });
-  return div.innerHTML;
+  container.replaceChildren(template.content);
 }
+
+// Делегирование: обработчик живёт на контейнере и переживает перерисовку.
+document.addEventListener("click", event => {
+  const btn = event.target.closest && event.target.closest(".copy-code-btn");
+  if (!btn) return;
+  const pre = btn.closest("pre");
+  if (!pre) return;
+  const code = pre.querySelector("code");
+  const text = code ? code.innerText : pre.innerText.replace(/Копировать$|Скопировано!$/, "");
+  navigator.clipboard.writeText(text).then(() => {
+    btn.textContent = "Скопировано!";
+    setTimeout(() => { btn.textContent = "Копировать"; }, 2000);
+  }).catch(() => showToast("Не удалось скопировать"));
+});
 
 function escapeHtml(str) {
   return String(str)
     .replace(/&/g, "&amp;").replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
 // ── Экран установки ──────────────────────────────────────────────────────────
@@ -499,7 +554,7 @@ window.onGenerationStart = function() {
 
 window.onToken = function(token) {
   state.currentResponse += token;
-  els.responseText.innerHTML = renderMarkdown(state.currentResponse);
+  renderMarkdownInto(els.responseText, state.currentResponse);
   // Плавный скролл вниз
   els.responseArea.scrollTop = els.responseArea.scrollHeight;
 };
@@ -514,6 +569,7 @@ window.onThink = function(thinkText) {
 window.onGenerationDone = function(stats) {
   setGenerating(false);
   els.responseActions.style.display = "flex";
+  renderMarkdownInto(els.responseText, state.currentResponse, true);
 
   // Финализируем блок рассуждений
   if (state.currentThink) {
@@ -578,6 +634,13 @@ window.showConfirm = function(message) {
     els.confirmMessage.textContent = message;
     els.confirmPanel.classList.remove("hidden");
   });
+};
+
+/** Закрыть открытый диалог подтверждения как «Отмена» (например, при остановке генерации). */
+window.cancelConfirm = function() {
+  els.confirmPanel.classList.add("hidden");
+  if (state.pendingConfirm) state.pendingConfirm.resolve(false);
+  state.pendingConfirm = null;
 };
 
 els.confirmOk?.addEventListener("click", () => {
@@ -818,10 +881,15 @@ function renderSettings(cfg) {
   hkRow.className = "settings-row";
   hkRow.innerHTML = `<label>Горячая клавиша</label>`;
   const hkInput = inputEl("text", `${(cfg.hotkey?.modifiers || []).join("+")}+${cfg.hotkey?.key || "space"}`, "");
+  const currentHotkey = hkInput.value;
+  hkInput.readOnly = true;
   hkInput.addEventListener("focus", () => {
     hkInput.value = "Нажмите сочетание…";
-    hkInput.addEventListener("keydown", captureHotkey, { once: true });
   });
+  hkInput.addEventListener("blur", () => {
+    if (hkInput.value === "Нажмите сочетание…") hkInput.value = currentHotkey;
+  });
+  hkInput.addEventListener("keydown", e => captureHotkey(e, hkInput));
   hkRow.appendChild(hkInput);
   secBehav.appendChild(hkRow);
 
@@ -1155,17 +1223,37 @@ function btnSm(text, cls, onClick) {
   return btn;
 }
 
-function captureHotkey(e) {
+/** Имя клавиши по физическому коду (не зависит от раскладки и Shift). */
+function hotkeyKeyName(e) {
+  const code = e.code || "";
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase();
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  return code.toLowerCase(); // space, comma, period, f1…f24, enter, …
+}
+
+function captureHotkey(e, input) {
   e.preventDefault();
+  e.stopPropagation();
+  if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) return; // ждём основную клавишу
+  if (e.key === "Escape" && input) { input.blur(); return; }
   const mods = [];
   if (e.ctrlKey) mods.push("ctrl");
   if (e.altKey) mods.push("alt");
   if (e.shiftKey) mods.push("shift");
-  const key = e.key.toLowerCase();
-  if (!["control", "alt", "shift", "meta"].includes(key)) {
-    api("set_hotkey", mods, key);
-    showToast(`Горячая клавиша: ${mods.join("+")}+${key}`);
+  if (!mods.includes("ctrl") && !mods.includes("alt")) {
+    showToast("Нужен модификатор Ctrl или Alt — иначе клавиша перехватится во всех программах");
+    return;
   }
+  const key = hotkeyKeyName(e);
+  const label = `${mods.join("+")}+${key}`;
+  Promise.resolve(api("set_hotkey", mods, key)).then(res => {
+    if (res && res.ok === false) {
+      showToast(res.error || "Не удалось установить горячую клавишу");
+      return;
+    }
+    if (input) { input.value = label; input.blur(); }
+    showToast(`Горячая клавиша: ${label}`);
+  });
 }
 
 // ── Быстрые команды (рендер) ─────────────────────────────────────────────────

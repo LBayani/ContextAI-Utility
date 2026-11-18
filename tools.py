@@ -15,8 +15,6 @@ import subprocess
 
 import send2trash
 
-import config as cfg
-
 logger = logging.getLogger(__name__)
 
 # ─── Запрещённые системные пути (всегда, независимо от настроек) ────────────
@@ -27,11 +25,38 @@ _SYSTEM_DENY = [
     os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), ""),
 ]
 
+_SEARCH_LIMIT = 50
+_READ_HARD_LIMIT = 200_000
+
 # ─── check_path ──────────────────────────────────────────────────────────────
 
 
 class PathDeniedError(Exception):
     """Путь не прошёл проверку безопасности."""
+
+
+def _is_within(target: Path, root: str | Path) -> bool:
+    """target совпадает с root или лежит внутри него (без учёта регистра в Windows)."""
+    try:
+        base = os.path.normcase(os.path.realpath(str(root))).rstrip("\\/")
+        candidate = os.path.normcase(str(target)).rstrip("\\/")
+    except Exception:
+        return False
+    if not base:
+        return False
+    return candidate == base or candidate.startswith(base + os.sep)
+
+
+def _is_whitelist_root(target: Path, whitelist: list[str] | None) -> bool:
+    """Путь — это сам корень белого списка (его нельзя удалить или переместить)."""
+    target_norm = os.path.normcase(str(target)).rstrip("\\/")
+    for root in whitelist or []:
+        try:
+            if os.path.normcase(os.path.realpath(root)).rstrip("\\/") == target_norm:
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def check_path(path: str, whitelist: list[str] | None = None) -> Path:
@@ -48,11 +73,11 @@ def check_path(path: str, whitelist: list[str] | None = None) -> Path:
         raise PathDeniedError(f"UNC/device paths запрещены: {path!r}")
 
     normalized = Path(os.path.realpath(path))
-    normalized_str = str(normalized).lower()
 
-    # Проверка системных запрещённых путей
+    # Проверка системных запрещённых путей (по компонентам пути, а не по
+    # префиксу строки: "C:\Program Files Data" — не "C:\Program Files").
     for denied in _SYSTEM_DENY:
-        if normalized_str.startswith(denied.lower()):
+        if _is_within(normalized, denied):
             raise PathDeniedError(f"Системный путь запрещён: {normalized}")
 
     # Проверка белого списка
@@ -218,8 +243,12 @@ def list_dir(path: str, cfg_ref: dict | None = None) -> ToolResult:
             return ToolResult(False, f"Не директория: {p}")
         items = []
         for entry in sorted(p.iterdir()):
-            kind = "dir" if entry.is_dir() else "file"
-            size = entry.stat().st_size if entry.is_file() else 0
+            try:
+                kind = "dir" if entry.is_dir() else "file"
+                size = entry.stat().st_size if entry.is_file() else 0
+            except OSError:
+                # Битая ссылка или нет доступа — не роняем весь листинг.
+                kind, size = "unknown", 0
             items.append({"name": entry.name, "type": kind, "size": size})
         return ToolResult(True, items)
     except PathDeniedError as exc:
@@ -240,12 +269,16 @@ def read_text_file(path: str, max_chars: int = 8000,
             return ToolResult(False, f"Файл не найден: {p}")
         if p.suffix.lower() in {".avif", ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}:
             return ToolResult(False, "Это файл изображения. Передайте его в контекст и задайте визуальный вопрос; не читайте изображение как текст.")
-        text = p.read_text(encoding="utf-8", errors="replace")
+        max_chars = max(1, min(int(max_chars), _READ_HARD_LIMIT))
+        # Читаем не больше нужного (+1 символ, чтобы понять, есть ли обрезка),
+        # а не весь файл целиком — он может быть гигабайтным.
+        with p.open("r", encoding="utf-8", errors="replace") as f:
+            text = f.read(max_chars + 1)
         truncated = len(text) > max_chars
         return ToolResult(True, {
             "content": text[:max_chars],
             "truncated": truncated,
-            "total_chars": len(text),
+            "size_bytes": p.stat().st_size,
         })
     except PathDeniedError as exc:
         return ToolResult(False, str(exc))
@@ -284,8 +317,20 @@ def search_files(root: str, pattern: str,
         r = check_path(root, wl)
         if not r.is_dir():
             return ToolResult(False, f"Не директория: {r}")
-        found = [str(p) for p in r.rglob(pattern)][:50]
-        return ToolResult(True, {"matches": found, "count": len(found)})
+        if ".." in Path(pattern).parts or Path(pattern).is_absolute() or Path(pattern).drive:
+            return ToolResult(False, "Шаблон не может содержать '..' или абсолютный путь.")
+        found: list[str] = []
+        # Ленивый обход: останавливаемся на лимите, а не собираем всё дерево.
+        for match in r.rglob(pattern):
+            try:
+                check_path(str(match), wl)
+            except PathDeniedError:
+                continue  # симлинк/junction наружу белого списка
+            found.append(str(match))
+            if len(found) >= _SEARCH_LIMIT:
+                break
+        return ToolResult(True, {"matches": found, "count": len(found),
+                                 "truncated": len(found) >= _SEARCH_LIMIT})
     except PathDeniedError as exc:
         return ToolResult(False, str(exc))
     except Exception as exc:
@@ -419,6 +464,8 @@ def move_file(src: str, dst: str, cfg_ref: dict | None = None) -> ToolResult:
         d = check_path(dst, wl)
         if not s.exists():
             return ToolResult(False, f"Источник не найден: {s}")
+        if _is_whitelist_root(s, app_cfg.get("whitelist_roots") or []):
+            return ToolResult(False, f"Нельзя переместить разрешённую корневую папку: {s}")
         if d.exists():
             return ToolResult(False, f"Целевой путь уже существует, файл не перезаписан: {d}")
         return ToolResult(True, {"src": str(s), "dst": str(d)}, needs_confirm=True,
@@ -437,12 +484,20 @@ def delete_to_recycle_bin(paths: list, cfg_ref: dict | None = None) -> ToolResul
     if not app_cfg.get("tools_modify_enabled", False):
         return ToolResult(False, "Инструменты изменения файлов отключены в настройках.")
     wl = get_effective_whitelist(app_cfg)
+    if not isinstance(paths, list) or not paths:
+        return ToolResult(False, "Не переданы пути для удаления.")
+    protected_roots = app_cfg.get("whitelist_roots") or []
     checked = []
     for p in paths:
         try:
-            checked.append(check_path(str(p), wl))
+            target = check_path(str(p), wl)
         except PathDeniedError as exc:
             return ToolResult(False, str(exc))
+        if _is_whitelist_root(target, protected_roots):
+            return ToolResult(False, f"Нельзя удалить разрешённую корневую папку целиком: {target}")
+        if not target.exists():
+            return ToolResult(False, f"Путь не найден: {target}")
+        checked.append(target)
     confirm_msg = "Будут перемещены в Корзину:\n" + "\n".join(str(p) for p in checked)
     # Реальное удаление происходит только после подтверждения пользователем (в agent.py)
     return ToolResult(True, {"paths": [str(p) for p in checked]},
@@ -557,9 +612,18 @@ def execute_tool(
                 return {"ok": False, "data": f"Ошибка открытия: {exc}"}
         if name == "delete_to_recycle_bin":
             try:
+                # Повторная проверка: между подтверждением и удалением путь мог
+                # смениться (например, на ссылку за пределы белого списка).
+                protected_roots = app_cfg.get("whitelist_roots") or []
+                targets = []
                 for p in result.data["paths"]:
-                    send2trash.send2trash(p)
-                return {"ok": True, "data": f"Удалено в Корзину: {result.data['paths']}"}
+                    target = check_path(p, wl)
+                    if _is_whitelist_root(target, protected_roots):
+                        raise PathDeniedError(f"Нельзя удалить разрешённую корневую папку: {target}")
+                    targets.append(target)
+                for target in targets:
+                    send2trash.send2trash(str(target))
+                return {"ok": True, "data": f"Удалено в Корзину: {[str(t) for t in targets]}"}
             except Exception as exc:
                 return {"ok": False, "data": f"Ошибка удаления: {exc}"}
         if name == "move_file":

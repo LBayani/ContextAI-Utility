@@ -7,7 +7,6 @@ import re
 import shutil
 import zipfile
 from pathlib import Path, PurePosixPath
-from typing import Any
 
 import config
 

@@ -21,3 +21,9 @@ runtime/
 # Editor
 .vscode/
 .idea/
+
+# Пользовательский конфиг (личные пути, хоткеи) — не коммитим
+data/config.json
+data/config.tmp
+data/show_window.flag
+data/skills/

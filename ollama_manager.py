@@ -9,7 +9,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import time
 import zipfile
 from dataclasses import asdict, is_dataclass
@@ -577,7 +576,7 @@ def run_setup(
     state.set_step("hardware", "running", "Автонастройка под железо…")
     progress()
 
-    from hardware import choose_profile, detect, fingerprint, format_hw_summary
+    from hardware import choose_profile, detect, fingerprint
     hw = detect()
     fp = fingerprint(hw)
     old_fp = app_cfg.get("hardware", {}).get("fingerprint")

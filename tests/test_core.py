@@ -12,12 +12,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import json
-import tempfile
+from typing import Any
 
 import pytest
 
 # ─── choose_profile (hardware.py) — чистая функция ───────────────────────────
-from hardware import HardwareInfo, GPUInfo, choose_profile, Profile
+from hardware import HardwareInfo, GPUInfo, choose_profile
 
 
 def hw(vram_gb=0, ram_gb=16, cores=4, discrete=True, gpu_type="nvidia", battery=False):
@@ -90,7 +90,7 @@ class TestChooseProfile:
 
     def test_flash_attention_for_gpu(self):
         p = choose_profile(hw(vram_gb=8))
-        assert p.server_env.get("FLASH_ATTENTION") == "1"
+        assert p.server_env.get("OLLAMA_FLASH_ATTENTION") == "1"
 
     def test_num_thread_for_cpu(self):
         p = choose_profile(hw(vram_gb=0, discrete=False, gpu_type="none", cores=6))
@@ -584,7 +584,7 @@ class TestBuiltinTools:
 
 class TestExtensions:
     def test_skill_hash_confirmation(self, tmp_path):
-        from extensions import load_skill, execute_skill, _compute_sha256
+        from extensions import load_skill, execute_skill
         skill_file = tmp_path / "demo_skill.py"
         skill_file.write_text('def add_one(x: int) -> int:\n    """Прибавить единицу."""\n    return x + 1\n', encoding="utf-8")
 
@@ -1316,9 +1316,9 @@ class TestFolderSorting:
         from app import JSBridge
 
         received = []
-        bridge = JSBridge(SimpleNamespace(_confirm_result=received.append))
-        bridge.confirm_action(True)
-        assert received == [True]
+        bridge = JSBridge(SimpleNamespace(_confirm_result=lambda r, cid=None: received.append((r, cid))))
+        bridge.confirm_action(True, 7)
+        assert received == [(True, 7)]
 
     def test_sort_files_groups_by_type_and_waits_for_confirmation(self, tmp_path):
         import tools

@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
 import sys
 from pathlib import Path
 from typing import NamedTuple
@@ -154,7 +153,7 @@ def run_doctor(app_dir: Path | None = None) -> int:
 
     if res.missing_required:
         print(f"[FAIL] Не найдены обязательные пакеты: {', '.join(res.missing_required)}")
-        print(f"       Команда для установки: pip install -r requirements.txt")
+        print("       Команда для установки: pip install -r requirements.txt")
     else:
         print("[OK] Все обязательные пакеты установлены")
 

@@ -11,7 +11,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 import subprocess
 import winreg
 from dataclasses import dataclass, field, asdict
@@ -283,7 +282,7 @@ def choose_profile(hw: HardwareInfo, model_size_gb: float = 2.0) -> Profile:
 
     # ── GPU режим ─────────────────────────────────────────────────────────────
     if gpu.is_discrete and vram_gb >= 2.0:
-        gpu_env = {**base_env, "FLASH_ATTENTION": "1", "OLLAMA_KV_CACHE_TYPE": "q8_0"}
+        gpu_env = {**base_env, "OLLAMA_FLASH_ATTENTION": "1", "OLLAMA_KV_CACHE_TYPE": "q8_0"}
 
         if vram_gb >= 12:
             ctx = 32768

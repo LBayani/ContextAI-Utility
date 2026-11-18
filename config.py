@@ -4,6 +4,7 @@ config.py — загрузка/атомарное сохранение config.js
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -119,7 +120,23 @@ def _ensure_dirs() -> None:
 
 def _migrate(data: dict[str, Any]) -> dict[str, Any]:
     """Применяем миграции схемы конфига."""
-    version = data.get("schema_version", 0)
+    # Глобальный хоткей без Ctrl/Alt перехватывает клавишу во всех программах
+    # (а старый код превращал ',' в PrintScreen) — возвращаем значение по умолчанию.
+    for hk_key in ("hotkey", "hotkey_screenshot"):
+        hk = data.get(hk_key)
+        if hk is None:
+            continue
+        mods = hk.get("modifiers") if isinstance(hk, dict) else None
+        if not isinstance(mods, list) or not ({"ctrl", "alt"} & set(mods)) or not hk.get("key"):
+            logger.warning("Сброшена некорректная горячая клавиша %s: %r", hk_key, hk)
+            data[hk_key] = copy.deepcopy(DEFAULT_CONFIG[hk_key])
+
+    # Ollama читает OLLAMA_FLASH_ATTENTION; старое имя переменной не действовало.
+    profile = data.get("profile")
+    if isinstance(profile, dict) and isinstance(profile.get("server_env"), dict):
+        env = profile["server_env"]
+        if "FLASH_ATTENTION" in env:
+            env.setdefault("OLLAMA_FLASH_ATTENTION", env.pop("FLASH_ATTENTION"))
 
     # Если указан несуществующий путь к библиотеке расширений (например, хардкод другого ПК),
     # сбрасываем его на переносимую стандартную папку.
@@ -150,19 +167,20 @@ def load() -> dict[str, Any]:
                 with path.open("r", encoding="utf-8") as f:
                     data = json.load(f)
                 data = _migrate(data)
-                merged = {**DEFAULT_CONFIG, **data}
+                # deepcopy: иначе изменения вложенных списков/словарей
+                # (quick_commands, whitelist_roots...) портят DEFAULT_CONFIG.
+                merged = {**copy.deepcopy(DEFAULT_CONFIG), **data}
                 # Защита от повреждённой кодировки (U+FFFD)
                 if "\ufffd" in str(merged.get("system_prompt", "")):
                     merged["system_prompt"] = DEFAULT_CONFIG["system_prompt"]
                 if any("\ufffd" in str(cmd.get("name", "")) for cmd in merged.get("quick_commands", [])):
-                    import copy
                     merged["quick_commands"] = copy.deepcopy(DEFAULT_CONFIG["quick_commands"])
                 return merged
             except Exception as exc:
                 logger.warning("Не удалось загрузить %s: %s", path, exc)
 
     logger.info("Конфиг не найден, используем значения по умолчанию.")
-    return dict(DEFAULT_CONFIG)
+    return copy.deepcopy(DEFAULT_CONFIG)
 
 
 def save(cfg: dict[str, Any]) -> None:

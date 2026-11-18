@@ -6,10 +6,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import threading
-import time
 from collections import Counter
-from typing import Any, Callable, Generator, Iterable
+from typing import Any, Callable
 
 import httpx
 
@@ -110,6 +110,11 @@ def _tool_call_hash(name: str, arguments: dict) -> str:
     return hashlib.md5(key.encode()).hexdigest()
 
 
+_MODEL_LOAD_TIMEOUT = 600.0
+_LOOP_TAIL_CHARS = 4000
+_PUNCT_ONLY = re.compile(r"[\W_]+")
+
+
 def _check_ngram_loop(text: str, n: int = 6, threshold: int = 4) -> bool:
     """
     Детектим зацикливание в сгенерированном тексте.
@@ -117,16 +122,25 @@ def _check_ngram_loop(text: str, n: int = 6, threshold: int = 4) -> bool:
     1. Циклические повторы на хвосте потока (фразы длины k, повторенные >= threshold раз подряд).
     2. Повторяющиеся n-граммы в локальном окне на хвосте текста (не по всему документу, чтобы не прерывать таблицы и код).
     """
-    words = text.split()
+    # Смотрим только на хвост: проверка вызывается на каждом токене, и разбор
+    # всего ответа делал бы её квадратичной на длинных ответах.
+    tail = text[-_LOOP_TAIL_CHARS:]
+    # Токены из одной пунктуации (разделители таблиц "|", "---", маркеры
+    # списков, скобки кода) повторяются естественно — их не учитываем.
+    words = [word for word in tail.split() if not _PUNCT_ONLY.fullmatch(word)]
     if len(words) < n * threshold:
         return False
 
     # 1. Проверка непрерывного циклического повторения на конце (период k от 1 до 25 слов)
-    max_k = min(25, len(words) // threshold)
-    for k in range(1, max_k + 1):
+    # Короткие периоды требуют больше повторов: «0 0 0 0» в коде или
+    # «да да да» — ещё не зацикливание, а 12 одинаковых слов подряд — уже да.
+    for k in range(1, 26):
+        reps = max(threshold, -(-12 // k))
+        if len(words) < reps * k:
+            continue
         unit = words[-k:]
         is_loop = True
-        for rep in range(1, threshold):
+        for rep in range(1, reps):
             segment = words[-(rep + 1) * k : -rep * k]
             if segment != unit:
                 is_loop = False
@@ -257,7 +271,13 @@ class Agent:
         # Large local models can spend several minutes loading on first use.
         # Keep connect failures short while allowing the streaming response to
         # arrive; HTTPX's scalar timeout is an inactivity timeout per read.
-        timeout = max(float(self.cfg.get("agent_timeout", 120)), 600.0)
+        # Only the first request of a run may include loading the model, so
+        # it gets at least _MODEL_LOAD_TIMEOUT; later tool iterations honour
+        # the configured agent_timeout.
+        try:
+            configured_timeout = max(float(self.cfg.get("agent_timeout", 120)), 5.0)
+        except (TypeError, ValueError):
+            configured_timeout = 120.0
         num_ctx = self.cfg.get("num_ctx", 8192)
         deep_thinking = self.cfg.get("deep_thinking", False)
         capabilities = self.cfg.get("capabilities", {})
@@ -387,9 +407,8 @@ class Agent:
                     chunk_text += value
                     accumulated_text += value
                     on_token(value)
-                    if _check_ngram_loop(accumulated_text):
-                        logger.warning("Обнаружено зацикливание в ответе")
 
+                timeout = max(configured_timeout, _MODEL_LOAD_TIMEOUT) if iteration == 1 else configured_timeout
                 try:
                     request_timeout = httpx.Timeout(timeout, connect=10.0, write=60.0, pool=10.0)
                     with httpx.Client(timeout=request_timeout) as client:
@@ -424,7 +443,8 @@ class Agent:
                                 if content:
                                     visible = tagged_calls.push(content)
                                     emit_visible_content(visible)
-                                    if _check_ngram_loop(accumulated_text):
+                                    if visible and _check_ngram_loop(accumulated_text):
+                                        logger.warning("Обнаружено зацикливание в ответе")
                                         on_error("Обнаружено зацикливание. Генерация остановлена.")
                                         return
 

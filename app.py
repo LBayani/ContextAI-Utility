@@ -73,17 +73,17 @@ if "--doctor" in sys.argv:
 
 # Защищенный импорт внешних зависимостей
 try:
-    import psutil
+    import psutil  # noqa: F401 — проверка наличия зависимости
     import webview  # pywebview
     import pystray
     from PIL import Image, ImageDraw
-    import win32api
-    import win32con
-    import win32clipboard
-    import httpx
-    import ollama
-    import pydantic
-    import send2trash
+    import win32api  # noqa: F401 — проверка наличия зависимости
+    import win32con  # noqa: F401 — проверка наличия зависимости
+    import win32clipboard  # noqa: F401 — проверка наличия зависимости
+    import httpx  # noqa: F401 — проверка наличия зависимости
+    import ollama  # noqa: F401 — проверка наличия зависимости
+    import pydantic  # noqa: F401 — проверка наличия зависимости
+    import send2trash  # noqa: F401 — проверка наличия зависимости
 except ImportError as _import_err:
     _err_msg = (
         f"Критическая ошибка импорта зависимостей: {_import_err}\n"
@@ -100,7 +100,6 @@ import context as context_module
 import hardware as hw_module
 import ollama_manager as om
 import tools as tools_module
-import extensions as ext_module
 
 # ─── Настройка расширенного логирования (при --debug) ─────────────────────────
 
@@ -202,21 +201,63 @@ MOD_SHIFT = 0x0004
 MOD_NOREPEAT = 0x4000
 
 VK_SPACE = 0x20
+# Имена — как в KeyboardEvent.code (в нижнем регистре) плюс сами символы.
 VK_MAP = {
-    "space": 0x20, "a": 0x41, "b": 0x42, "c": 0x43,
-    "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73,
+    "space": 0x20, " ": 0x20, "enter": 0x0D, "tab": 0x09, "backspace": 0x08,
+    "insert": 0x2D, "delete": 0x2E, "home": 0x24, "end": 0x23,
+    "pageup": 0x21, "pagedown": 0x22,
+    "arrowleft": 0x25, "arrowup": 0x26, "arrowright": 0x27, "arrowdown": 0x28,
+    "pause": 0x13, "printscreen": 0x2C,
+    # OEM-клавиши: ord() у этих символов совпадает с другими VK (',' = 0x2C = PrintScreen).
+    "semicolon": 0xBA, ";": 0xBA, "equal": 0xBB, "=": 0xBB,
+    "comma": 0xBC, ",": 0xBC, "minus": 0xBD, "-": 0xBD,
+    "period": 0xBE, ".": 0xBE, "slash": 0xBF, "/": 0xBF,
+    "backquote": 0xC0, "`": 0xC0, "bracketleft": 0xDB, "[": 0xDB,
+    "backslash": 0xDC, "\\": 0xDC, "bracketright": 0xDD, "]": 0xDD,
+    "quote": 0xDE, "'": 0xDE,
 }
+VK_MAP.update({f"f{i}": 0x70 + i - 1 for i in range(1, 25)})
+VK_MAP.update({f"numpad{i}": 0x60 + i for i in range(10)})
 
 WM_HOTKEY = 0x0312
+DEFAULT_HOTKEY = {"modifiers": ["ctrl", "alt"], "key": "space"}
+DEFAULT_HOTKEY_SCREENSHOT = {"modifiers": ["ctrl", "alt", "shift"], "key": "space"}
 
 
-def _vk_code(key: str) -> int:
-    k = key.lower()
+def _vk_code(key: str) -> int | None:
+    """VK-код клавиши или None, если клавиша не поддерживается."""
+    k = str(key or "").lower()
     if k in VK_MAP:
         return VK_MAP[k]
-    if len(k) == 1:
+    if len(k) == 1 and ("a" <= k <= "z" or "0" <= k <= "9"):
         return ord(k.upper())
-    return VK_SPACE
+    return None
+
+
+def validate_hotkey(mods: Any, key: Any) -> str | None:
+    """Текст ошибки, если сочетание нельзя регистрировать глобально, иначе None."""
+    if not isinstance(mods, list) or not all(m in ("ctrl", "alt", "shift") for m in mods):
+        return "Некорректные модификаторы"
+    if "ctrl" not in mods and "alt" not in mods:
+        return "Нужен модификатор Ctrl или Alt: без него клавиша перехватывается во всех программах"
+    if _vk_code(key) is None:
+        return f"Клавиша {key!r} не поддерживается"
+    return None
+
+
+def describe_hotkey(hk: dict) -> str:
+    names = {"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift"}
+    key = str(hk.get("key", "space"))
+    key_label = "Space" if key in ("space", " ") else key.upper() if len(key) == 1 else key.capitalize()
+    return "+".join([names.get(m, m) for m in hk.get("modifiers", [])] + [key_label])
+
+
+def _effective_hotkey(hk: Any, default: dict) -> dict:
+    if isinstance(hk, dict) and validate_hotkey(hk.get("modifiers"), hk.get("key")) is None:
+        return hk
+    if hk != default:
+        logger.warning("Некорректная горячая клавиша %r, используется %s", hk, describe_hotkey(default))
+    return default
 
 
 def _mods_flags(mods: list[str]) -> int:
@@ -244,7 +285,7 @@ class HotkeyThread(threading.Thread):
     def run(self) -> None:
         try:
             user32 = ctypes.windll.user32
-            self._thread_id = threading.get_ident()
+            self._thread_id = threading.get_native_id()
             self._register_hotkeys(user32)
         except Exception as exc:
             self.app.hotkey_registered = False
@@ -278,9 +319,10 @@ class HotkeyThread(threading.Thread):
 
     def _register_hotkeys(self, user32) -> None:
         cfg = self.app.cfg
-        hk = cfg.get("hotkey", {"modifiers": ["ctrl", "alt"], "key": "space"})
-        mods = _mods_flags(hk.get("modifiers", ["ctrl", "alt"]))
-        vk = _vk_code(hk.get("key", "space"))
+        hk = _effective_hotkey(cfg.get("hotkey"), DEFAULT_HOTKEY)
+        hk_label = describe_hotkey(hk)
+        mods = _mods_flags(hk["modifiers"])
+        vk = _vk_code(hk["key"])
         kernel32 = ctypes.windll.kernel32
         get_last_error = getattr(user32, "GetLastError", None)
         if not callable(get_last_error):
@@ -292,19 +334,18 @@ class HotkeyThread(threading.Thread):
                 if err == 1409
                 else "Проверьте комбинацию и разрешения приложения."
             )
-            err_msg = f"Не удалось зарегистрировать основной хоткей Ctrl+Alt+Space (код ошибки Win32: {err}). {reason}"
+            err_msg = f"Не удалось зарегистрировать основной хоткей {hk_label} (код ошибки Win32: {err}). {reason}"
             logger.warning(err_msg)
             self.app.hotkey_registered = False
             self.app.hotkey_error = err_msg
         else:
             self.app.hotkey_registered = True
             self.app.hotkey_error = None
-            logger.info("Основной хоткей Ctrl+Alt+Space успешно зарегистрирован")
+            logger.info("Основной хоткей %s успешно зарегистрирован", hk_label)
 
-        hk2 = cfg.get("hotkey_screenshot",
-                       {"modifiers": ["ctrl", "alt", "shift"], "key": "space"})
-        mods2 = _mods_flags(hk2.get("modifiers", ["ctrl", "alt", "shift"]))
-        vk2 = _vk_code(hk2.get("key", "space"))
+        hk2 = _effective_hotkey(cfg.get("hotkey_screenshot"), DEFAULT_HOTKEY_SCREENSHOT)
+        mods2 = _mods_flags(hk2["modifiers"])
+        vk2 = _vk_code(hk2["key"])
         if not callable(get_last_error):
             kernel32.SetLastError(0)
         if not user32.RegisterHotKey(None, 2, mods2, vk2):
@@ -395,9 +436,9 @@ class JSBridge:
         if self.app.current_agent:
             self.app.current_agent.stop()
 
-    def confirm_action(self, approved: bool) -> None:
+    def confirm_action(self, approved: bool, confirm_id: int | None = None) -> None:
         """Получить решение из диалога подтверждения в интерфейсе."""
-        self.app._confirm_result(bool(approved))
+        self.app._confirm_result(bool(approved), confirm_id)
 
     def set_deep_thinking(self, enabled: bool) -> dict:
         self.app.cfg["deep_thinking"] = bool(enabled)
@@ -592,14 +633,25 @@ class JSBridge:
             self.app._js(f"showToast({json.dumps(msg)})")
         threading.Thread(target=run, daemon=True).start()
 
-    def set_hotkey(self, mods: list, key: str) -> None:
-        self.app.cfg["hotkey"] = {"modifiers": mods, "key": key}
+    def set_hotkey(self, mods: list, key: str) -> dict:
+        error = validate_hotkey(mods, key)
+        if error:
+            return {"ok": False, "error": error}
+        self.app.cfg["hotkey"] = {"modifiers": list(mods), "key": str(key).lower()}
         cfg_module.save(self.app.cfg)
-        # Перезапускаем хоткей
-        if self.app.hotkey_thread:
-            self.app.hotkey_thread.stop()
-        self.app.hotkey_thread = HotkeyThread(self.app)
-        self.app.hotkey_thread.start()
+        # Перезапускаем хоткей. Старый поток должен успеть вызвать
+        # UnregisterHotKey, иначе новая регистрация получит ошибку 1409.
+        old_thread = self.app.hotkey_thread
+        if old_thread:
+            old_thread.stop()
+            old_thread.join(timeout=2.0)
+        new_thread = HotkeyThread(self.app)
+        self.app.hotkey_thread = new_thread
+        new_thread.start()
+        new_thread.registration_ready.wait(timeout=5.0)
+        if not self.app.hotkey_registered:
+            return {"ok": False, "error": self.app.hotkey_error or "Не удалось зарегистрировать горячую клавишу"}
+        return {"ok": True, "hotkey": describe_hotkey(self.app.cfg["hotkey"])}
 
     def remove_context(self, chip_id: str) -> None:
         self.app.context_chips.pop(chip_id, None)
@@ -893,6 +945,9 @@ class ContextAIApp:
         self.context_chips: dict[str, Any] = {}  # id -> ContextInfo
         self.source_hwnd = 0  # HWND окна, из которого вызвали утилиту
         self._js_queue: queue.Queue = queue.Queue()
+        self._confirm_lock = threading.Lock()
+        self._confirm_seq = 0
+        self._pending_confirm: Optional[dict] = None
         self._window_position = (self._center_x() - 340, self._center_y_top() - 210)
 
     def apply_hardware_mode(self, mode: str) -> None:
@@ -1243,45 +1298,26 @@ class ContextAIApp:
             safe = json.dumps(t, ensure_ascii=False)
             self._js(f"window.onThink && window.onThink({safe})")
 
+        def confirm_cb(msg: str) -> bool:
+            """Синхронно спрашиваем пользователя через UI и ждём ответа."""
+            return self._ask_confirm(msg, agent)
+
         def on_tool_call(name: str, args: dict) -> dict:
             if name.startswith(("skill_", "mcp_")):
                 import extensions
+                # Инструменты расширений могут делать что угодно (писать файлы,
+                # ходить в сеть), поэтому каждый вызов подтверждает пользователь.
+                args_preview = json.dumps(args, ensure_ascii=False, indent=1)
+                if len(args_preview) > 800:
+                    args_preview = args_preview[:800] + "…"
+                if not confirm_cb(f"Модель хочет вызвать инструмент расширения «{name}».\n"
+                                  f"Аргументы:\n{args_preview}\n\nРазрешить?"):
+                    return {"ok": False, "data": "Действие отменено пользователем."}
                 return extensions.execute_extension_tool(name, args)
-            # Подтверждение через JS showConfirm
+
             fn_info = tools_module._REGISTRY.get(name)
-            needs_confirm = fn_info[1] if fn_info else False
-            is_destructive = fn_info[2] if fn_info else False
-
-            confirm_cb = None
-            if needs_confirm or is_destructive:
-                def confirm_cb(msg: str) -> bool:
-                    # Синхронный вызов JS из Python — ждём результата
-                    result_holder = [None]
-                    done = threading.Event()
-
-                    def _ask():
-                        try:
-                            # Используем JS Promise через evaluate_js
-                            safe_msg = json.dumps(msg, ensure_ascii=False)
-                            self._js(
-                                f"window.showConfirm({safe_msg}).then("
-                                f"  r => window.pywebview.api.confirm_action(r)"
-                                f")"
-                            )
-                        except Exception:
-                            result_holder[0] = False
-                            done.set()
-
-                    # Регистрируем временный обработчик
-                    self._pending_confirm_event = done
-                    self._pending_confirm_result = result_holder
-                    _ask()
-                    if not done.wait(timeout=120):
-                        logger.error("Истекло время ожидания подтверждения инструмента %s", name)
-                        return False
-                    return bool(result_holder[0])
-
-            result = tools_module.execute_tool(name, args, agent_cfg, confirm_cb)
+            needs_confirm = bool(fn_info and (fn_info[1] or fn_info[2]))
+            result = tools_module.execute_tool(name, args, agent_cfg, confirm_cb if needs_confirm else None)
             if name == "install_extension_from_library" and result.get("ok"):
                 self._js("window.refreshSettings && window.refreshSettings()")
             return result
@@ -1300,6 +1336,11 @@ class ContextAIApp:
             self._save_history(messages, stats)
 
         def on_error(msg: str):
+            # Показываем уже сгенерированный текст, а не теряем хвост буфера.
+            if token_buffer:
+                txt = "".join(token_buffer)
+                token_buffer.clear()
+                self._js(f"window.onToken && window.onToken({json.dumps(txt, ensure_ascii=False)})")
             safe = json.dumps(msg, ensure_ascii=False)
             self._js(f"window.onGenerationError && window.onGenerationError({safe})")
             self.current_agent = None
@@ -1311,12 +1352,49 @@ class ContextAIApp:
             name="agent-stream",
         ).start()
 
-    def _confirm_result(self, result: bool) -> None:
+    def _ask_confirm(self, msg: str, agent: "agent_module.Agent", timeout: float = 120.0) -> bool:
+        """Показать диалог подтверждения и дождаться ответа, остановки агента или тайм-аута."""
+        with self._confirm_lock:
+            self._confirm_seq += 1
+            confirm_id = self._confirm_seq
+            pending = {"id": confirm_id, "result": False, "event": threading.Event()}
+            self._pending_confirm = pending
+        safe_msg = json.dumps(msg, ensure_ascii=False)
+        try:
+            self._js(
+                f"window.showConfirm({safe_msg}).then("
+                f"  r => window.pywebview.api.confirm_action(r, {confirm_id})"
+                f")"
+            )
+        except Exception:
+            logger.exception("Не удалось показать диалог подтверждения")
+            return False
+        deadline = time.monotonic() + timeout
+        try:
+            while not pending["event"].wait(timeout=0.25):
+                if agent._stop():
+                    logger.info("Подтверждение отменено: генерация остановлена")
+                    self._js("window.cancelConfirm && window.cancelConfirm()")
+                    return False
+                if time.monotonic() > deadline:
+                    logger.error("Истекло время ожидания подтверждения")
+                    self._js("window.cancelConfirm && window.cancelConfirm()")
+                    return False
+            return bool(pending["result"])
+        finally:
+            with self._confirm_lock:
+                if self._pending_confirm is pending:
+                    self._pending_confirm = None
+
+    def _confirm_result(self, result: bool, confirm_id: int | None = None) -> None:
         """Вызывается из JS когда пользователь нажал кнопку подтверждения."""
-        if hasattr(self, "_pending_confirm_result") and self._pending_confirm_result:
-            self._pending_confirm_result[0] = result
-        if hasattr(self, "_pending_confirm_event") and self._pending_confirm_event:
-            self._pending_confirm_event.set()
+        with self._confirm_lock:
+            pending = self._pending_confirm
+            # Ответ на устаревший (отменённый) диалог не должен подтвердить новый.
+            if not pending or (confirm_id is not None and pending["id"] != confirm_id):
+                return
+            pending["result"] = bool(result)
+            pending["event"].set()
 
     def _build_messages(self, text: str, chips: list) -> list[dict]:
         """Строим нативное для Ollama сообщение, включая выбранные изображения."""
@@ -1639,15 +1717,18 @@ def cli_no_ui(cfg: dict) -> None:
 
         def on_token(t): print(t, end="", flush=True)
         def on_think(t): print(f"\033[90m[думаю: {t}]\033[0m", end="", flush=True)
+        def confirm(message):
+            answer = input(f"{message}\nРазрешить? [y/N]: ").strip().lower()
+            return answer in ("y", "yes", "д", "да")
+
         def on_tool_call(name, arguments):
             if name.startswith(("skill_", "mcp_")):
                 import extensions
+                if not confirm(f"Вызвать инструмент расширения «{name}» с аргументами {json.dumps(arguments, ensure_ascii=False)[:800]}?"):
+                    return {"ok": False, "data": "Действие отменено пользователем."}
                 return extensions.execute_extension_tool(name, arguments)
             fn_info = tools_module._REGISTRY.get(name)
             needs_confirm = bool(fn_info and (fn_info[1] or fn_info[2]))
-            def confirm(message):
-                answer = input(f"{message}\nРазрешить? [y/N]: ").strip().lower()
-                return answer in ("y", "yes", "д", "да")
             return tools_module.execute_tool(name, arguments, cfg, confirm if needs_confirm else None)
         def on_done(s): print(f"\n[{s.get('iterations', 0)} итер.]")
         def on_error(m): print(f"\nОшибка: {m}")
