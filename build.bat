@@ -88,6 +88,8 @@ REM 2. Запуск PyInstaller
   --hidden-import=pydantic ^
   --hidden-import=send2trash ^
   --hidden-import=mcp ^
+  --hidden-import=pymupdf ^
+  --hidden-import=fitz ^
   --collect-all=webview ^
   %MAIN%
 
@@ -118,7 +120,8 @@ echo - Временная папка "build" была автоматически
 echo.
 echo Запуск приложения:
 echo   - Двойной клик по: %DIST_EXE%
-echo   - Или через скрипт: run.bat
+echo   - Или через скрипт: set CONTEXTAI_USE_BUILD=1 ^&^& run.bat
+echo   - Меню Проводника для сборки: запустите ContextAI.exe и включите «Подменю ContextAI» в настройках
 echo ======================================================
 echo.
 pause
