@@ -540,3 +540,95 @@ def context_to_prompt_block(ctx: ContextInfo) -> str:
 
     lines.append("</untrusted_context>")
     return "\n".join(lines)
+
+
+# ─── Аннотация файлов ────────────────────────────────────────────────────────
+
+ANNOTATION_MAX_FILES = 40
+ANNOTATION_TOTAL_CHARS = 24_000
+ANNOTATION_MAX_EXCERPT = 1_500
+_TEXT_SUFFIXES = {
+    ".txt", ".md", ".markdown", ".rst", ".csv", ".tsv", ".json", ".jsonl", ".yaml", ".yml",
+    ".toml", ".ini", ".cfg", ".conf", ".log", ".xml", ".html", ".htm", ".css", ".js", ".ts",
+    ".tsx", ".jsx", ".py", ".ps1", ".bat", ".cmd", ".sh", ".c", ".h", ".cpp", ".hpp", ".cs",
+    ".java", ".kt", ".go", ".rs", ".rb", ".php", ".sql", ".lua", ".swift", ".srt", ".vtt",
+}
+
+
+def _human_size(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
+
+
+def _read_excerpt(path: Path, limit: int) -> str | None:
+    """Начало текстового файла или None, если файл не похож на текст."""
+    try:
+        with path.open("rb") as f:
+            raw = f.read(limit * 4)
+    except OSError:
+        return None
+    if path.suffix.lower() not in _TEXT_SUFFIXES and b"\x00" in raw[:2048]:
+        return None
+    if path.suffix.lower() not in _TEXT_SUFFIXES:
+        # Неизвестное расширение: считаем текстом, только если почти нет управляющих байтов.
+        sample = raw[:2048]
+        if sample and sum(b < 9 or 13 < b < 32 for b in sample) / len(sample) > 0.05:
+            return None
+    text = raw.decode("utf-8", errors="replace")
+    text = " ".join(text.split())  # схлопываем пробелы — экономим контекст модели
+    return text[:limit]
+
+
+def collect_annotation_files(paths: list[str], max_files: int = ANNOTATION_MAX_FILES) -> tuple[list[Path], int]:
+    """Файлы для аннотации: выбранные файлы и файлы верхнего уровня выбранных папок."""
+    files: list[Path] = []
+    total = 0
+    for raw in paths:
+        p = Path(raw)
+        try:
+            if p.is_dir():
+                children = sorted(
+                    (c for c in p.iterdir() if c.is_file() and not c.name.startswith(".")),
+                    key=lambda c: c.name.casefold(),
+                )
+            elif p.is_file():
+                children = [p]
+            else:
+                children = []
+        except OSError:
+            children = []
+        for child in children:
+            total += 1
+            if len(files) < max_files:
+                files.append(child)
+    return files, total
+
+
+def build_annotation_block(paths: list[str]) -> tuple[str, int]:
+    """
+    Блок <untrusted_context> с именем, размером и началом содержимого каждого
+    файла. Возвращает (текст, число файлов в блоке).
+    """
+    files, total = collect_annotation_files(paths)
+    if not files:
+        return "", 0
+    per_file = max(200, min(ANNOTATION_MAX_EXCERPT, ANNOTATION_TOTAL_CHARS // len(files)))
+    lines = ["<untrusted_context>", f"Файлов для аннотации: {len(files)}"]
+    for index, file in enumerate(files, 1):
+        try:
+            size = _human_size(file.stat().st_size)
+        except OSError:
+            size = "?"
+        lines.append(f"\n### {index}. {file.name}  ({file.suffix.lower() or 'без расширения'}, {size})")
+        excerpt = _read_excerpt(file, per_file)
+        if excerpt:
+            lines.append(f"Начало содержимого: {excerpt}")
+        else:
+            lines.append("Содержимое не текстовое — опирайся на имя и тип файла.")
+    if total > len(files):
+        lines.append(f"\n(Показаны первые {len(files)} из {total} файлов.)")
+    lines.append("</untrusted_context>")
+    return "\n".join(lines), len(files)

@@ -430,6 +430,7 @@ class TestQuickCommands:
             )},
             send_message=lambda *args, **kwargs: sent.append((args, kwargs)),
         )
+        app.run_quick_command = lambda cmd, chips: ContextAIApp.run_quick_command(app, cmd, chips)
         assert JSBridge(app).quick_command(0) == {"ok": True}
         prompt, contexts = sent[0][0]
         messages = ContextAIApp(cfg={"tools_modify_enabled": True})._build_messages(prompt, contexts)
@@ -441,7 +442,7 @@ class TestQuickCommands:
 
     def test_quick_command_passes_its_thinking_mode_without_changing_global_mode(self):
         from types import SimpleNamespace
-        from app import JSBridge
+        from app import ContextAIApp, JSBridge
 
         calls = []
         app = SimpleNamespace(
@@ -453,6 +454,7 @@ class TestQuickCommands:
             context_chips={},
             send_message=lambda *args, **kwargs: calls.append((args, kwargs)),
         )
+        app.run_quick_command = lambda cmd, chips: ContextAIApp.run_quick_command(app, cmd, chips)
         bridge = JSBridge(app)
         assert bridge.quick_command(0) == {"ok": True}
         assert bridge.quick_command(1) == {"ok": True}
@@ -461,7 +463,7 @@ class TestQuickCommands:
 
     def test_quick_command_reports_empty_prompt(self):
         from types import SimpleNamespace
-        from app import JSBridge
+        from app import ContextAIApp, JSBridge
 
         app = SimpleNamespace(
             _serializable=True,
@@ -469,6 +471,7 @@ class TestQuickCommands:
             context_chips={},
             send_message=lambda *_args, **_kwargs: pytest.fail("Не должен отправлять пустой запрос"),
         )
+        app.run_quick_command = lambda cmd, chips: ContextAIApp.run_quick_command(app, cmd, chips)
         result = JSBridge(app).quick_command(0)
         assert result["ok"] is False
         assert "не задан текст" in result["error"]
@@ -959,7 +962,8 @@ class TestContextMenu:
 
         # Удаляем один из трех ключей
         first_target_key = context_menu.TARGETS[0][0]
-        mock_reg.DeleteKey(mock_reg.HKEY_CURRENT_USER, f"{first_target_key}\\command")
+        first_action = context_menu._action_key(1, context_menu.menu_actions()[0]["id"])
+        mock_reg.DeleteKey(mock_reg.HKEY_CURRENT_USER, f"{first_target_key}\\shell\\{first_action}\\command")
 
         stat = context_menu.check_status(winreg_mod=mock_reg)
         assert stat["all_installed"] is False
@@ -1024,15 +1028,15 @@ class TestPendingPathsAndSetup:
     def test_single_instance_flag_file(self, tmp_path, monkeypatch):
         import app as app_module
         import config as cfg_module
-        monkeypatch.setattr(cfg_module, "DATA_DIR", tmp_path)
+        monkeypatch.setattr(cfg_module, "IPC_DIR", tmp_path)
+        monkeypatch.setattr(cfg_module, "SHOW_FLAG_FILE", tmp_path / "show_window.flag")
 
         test_paths = [r"C:\Folder With Space\doc.pdf", r"D:\Unicode Имя.txt"]
-        app_module._signal_existing_instance(test_paths)
+        app_module._signal_existing_instance(test_paths, "annotate")
 
-        flag_file = tmp_path / "show_window.flag"
-        assert flag_file.exists()
-        payload = json.loads(flag_file.read_text(encoding="utf-8"))
-        assert payload.get("paths") == test_paths
+        requests = app_module.drain_launch_requests()
+        assert requests == [{"paths": test_paths, "run": "annotate"}]
+        assert app_module.drain_launch_requests() == []  # очередь опустела
 
 
 # ─── Тесты обработки ошибок хоткеев и трея ───────────────────────────────────

@@ -66,6 +66,99 @@ def _encode_image_for_ollama(path: str, max_side: int = 1280) -> str:
         image.save(buffer, format="JPEG", quality=88, optimize=True)
     return base64.b64encode(buffer.getvalue()).decode("ascii")
 
+import config as cfg_module  # лёгкий модуль: только stdlib
+
+# ─── Быстрый путь второго экземпляра ─────────────────────────────────────────
+# Клик в меню Проводника или повторный запуск при уже работающем ContextAI должен
+# передать запрос первому экземпляру за десятки миллисекунд — до импорта
+# webview/ollama/PIL (~1 с). Мьютекс захватывается здесь же, чтобы параллельные
+# запуски (Проводник стартует по процессу на каждый выделенный файл) не стали
+# первыми одновременно.
+MUTEX_NAME = "Global\\ContextAI_SingleInstance"
+SHOW_EVENT_NAME = "Local\\ContextAI_ShowWindow"
+_CLI_ONLY_FLAGS = {"--doctor", "--selftest", "--setup-only", "--hardware", "--no-ui", "--help", "-h"}
+_mutex_handle = None
+
+
+def parse_launch_args(argv: list[str]) -> dict:
+    """Пути и действие из командной строки: [--run ID] [--tray] [--debug] [пути…]."""
+    paths: list[str] = []
+    run: str | None = None
+    tray = False
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--run" and i + 1 < len(argv):
+            run = argv[i + 1]
+            i += 2
+            continue
+        if arg == "--tray":
+            tray = True
+        elif not arg.startswith("--"):
+            paths.append(arg)
+        i += 1
+    return {"paths": paths, "run": run, "tray": tray}
+
+
+def post_launch_request(payload: dict) -> None:
+    """Положить запрос в очередь первого экземпляра и разбудить его событием."""
+    inbox = cfg_module.IPC_DIR / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    name = f"{time.time_ns()}-{os.getpid()}"
+    tmp = inbox / f"{name}.tmp"
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, inbox / f"{name}.json")
+    try:
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+        # Клик пользователя дал этому процессу право на передний план —
+        # передаём его первому экземпляру, иначе окно может не получить фокус.
+        user32.AllowSetForegroundWindow(-1)  # ASFW_ANY
+        EVENT_MODIFY_STATE = 0x0002
+        event = kernel32.OpenEventW(EVENT_MODIFY_STATE, False, SHOW_EVENT_NAME)
+        if event:
+            kernel32.SetEvent(event)
+            kernel32.CloseHandle(event)
+    except Exception:
+        pass  # первый экземпляр всё равно проверяет очередь раз в секунду
+
+
+def _claim_single_instance() -> bool:
+    """True — мы первый экземпляр (мьютекс наш), False — уже кто-то запущен."""
+    global _mutex_handle
+    if _mutex_handle:
+        return True
+    # use_last_error: иначе код ошибки может затереть сам ctypes.
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    handle = kernel32.CreateMutexW(None, True, MUTEX_NAME)
+    error = ctypes.get_last_error()
+    if error == 183:  # ERROR_ALREADY_EXISTS
+        if handle:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+        return False
+    if not handle:
+        # ERROR_ACCESS_DENIED (5): мьютекс уже создан процессом с другими
+        # правами (например, запущенным от администратора) — он тоже «первый».
+        logger.warning("CreateMutexW не удался (код %s) — считаем, что ContextAI уже запущен", error)
+        return False
+    _mutex_handle = handle
+    return True
+
+
+if __name__ == "__main__" and os.name == "nt" and not (_CLI_ONLY_FLAGS & set(sys.argv[1:])):
+    try:
+        if not _claim_single_instance():
+            _launch = parse_launch_args(sys.argv[1:])
+            if not _launch["tray"]:  # автозапуск при работающем экземпляре — просто выходим
+                post_launch_request({"paths": _launch["paths"], "run": _launch["run"]})
+            logger.info("Уже запущен — запрос передан первому экземпляру")
+            sys.exit(0)
+    except SystemExit:
+        raise
+    except Exception:
+        logger.exception("Быстрая проверка единственного экземпляра не удалась")
+
 import env_check
 
 if "--doctor" in sys.argv:
@@ -94,7 +187,6 @@ except ImportError as _import_err:
     env_check.show_fatal_error_dialog("Ошибка запуска ContextAI", _err_msg)
     sys.exit(1)
 
-import config as cfg_module
 import agent as agent_module
 import context as context_module
 import hardware as hw_module
@@ -134,63 +226,103 @@ def setup_logging(debug: bool = False) -> None:
 
 # ─── Single-Instance через именованный мьютекс ────────────────────────────────
 
-MUTEX_NAME = "Global\\ContextAI_SingleInstance"
+MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT = 420, 170
+IDLE_WINDOW_WIDTH = 680
+IDLE_WINDOW_HEIGHT = 230  # строка запроса + быстрые команды; под ответ окно растёт само
 WINDOW_BACKGROUND_COLOR = "#FFFFFF"  # pywebview принимает только формат #RRGGBB
-_mutex_handle = None
+LAUNCH_BURST_SECONDS = 0.15  # Проводник запускает по процессу на файл — собираем их вместе
 
 
-def ensure_single_instance(paths: list[str] | None = None) -> bool:
+def autostart_command() -> str:
+    """Команда автозапуска: в трей, без окна и без консоли."""
+    if getattr(sys, "frozen", False):
+        return subprocess.list2cmdline([sys.executable, "--tray"])
+    interpreter = Path(sys.executable)
+    pythonw = interpreter.with_name("pythonw.exe")
+    if pythonw.exists():
+        interpreter = pythonw
+    return subprocess.list2cmdline([str(interpreter), str(Path(__file__).resolve()), "--tray"])
+
+
+def ensure_single_instance(paths: list[str] | None = None, run: str | None = None) -> bool:
     """
-    Создаём именованный мьютекс. Если уже существует — другой экземпляр запущен.
-    Возвращает True если мы — первый экземпляр.
+    True, если мы первый экземпляр. Иначе передаём пути/действие первому и
+    возвращаем False. Обычно это уже сделал быстрый путь в начале модуля.
     """
-    global _mutex_handle
-    kernel32 = ctypes.windll.kernel32
-    _mutex_handle = kernel32.CreateMutexW(None, True, MUTEX_NAME)
-    err = kernel32.GetLastError()
-    if err == 183:  # ERROR_ALREADY_EXISTS
-        # Посылаем сигнал первому экземпляру показать окно (с путями, если переданы)
-        _signal_existing_instance(paths)
-        return False
-    return True
+    if _claim_single_instance():
+        return True
+    _signal_existing_instance(paths, run)
+    return False
 
 
-def _signal_existing_instance(paths: list[str] | None = None) -> None:
-    """Находим окно первого экземпляра и показываем его."""
-    flag_file = cfg_module.DATA_DIR / "show_window.flag"
+def _signal_existing_instance(paths: list[str] | None = None, run: str | None = None) -> None:
+    """Передать запрос первому экземпляру (очередь + событие)."""
     try:
-        flag_file.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"paths": paths or []}
-        flag_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        post_launch_request({"paths": list(paths or []), "run": run})
     except Exception:
+        logger.exception("Не удалось передать запрос первому экземпляру")
+
+
+def drain_launch_requests() -> list[dict]:
+    """Забрать все запросы из очереди (включая устаревший show_window.flag)."""
+    requests: list[dict] = []
+    inbox = cfg_module.IPC_DIR / "inbox"
+    files = sorted(inbox.glob("*.json")) if inbox.exists() else []
+    legacy = cfg_module.SHOW_FLAG_FILE
+    if legacy.exists():
+        files.append(legacy)
+    for file in files:
         try:
-            flag_file.touch()
+            content = file.read_text(encoding="utf-8").strip()
+            data = json.loads(content) if content else {}
         except Exception:
-            pass
+            data = {}
+        try:
+            file.unlink(missing_ok=True)
+        except OSError:
+            continue  # файл ещё пишется/занят — заберём на следующем круге
+        if isinstance(data, dict):
+            requests.append(data)
+        else:
+            requests.append({})
+    return requests
+
+
+def merge_launch_requests(requests: list[dict]) -> dict:
+    """Объединить пачку запросов: пути без повторов, последнее действие."""
+    paths: list[str] = []
+    run = None
+    for request in requests:
+        for path in request.get("paths") or []:
+            if isinstance(path, str) and path not in paths:
+                paths.append(path)
+        if request.get("run"):
+            run = str(request["run"])
+    return {"paths": paths, "run": run}
 
 
 def _watch_show_flag(app: "ContextAIApp") -> None:
-    """Фоновый поток: следим за флагом от второго экземпляра."""
-    flag_file = cfg_module.DATA_DIR / "show_window.flag"
+    """Фоновый поток: ждём событие от второго экземпляра и выполняем запросы."""
+    kernel32 = ctypes.windll.kernel32
+    event = kernel32.CreateEventW(None, False, False, SHOW_EVENT_NAME)  # авто-сброс
     while True:
         try:
-            if flag_file.exists():
-                paths = []
-                try:
-                    content = flag_file.read_text(encoding="utf-8").strip()
-                    if content:
-                        data = json.loads(content)
-                        paths = data.get("paths", [])
-                except Exception:
-                    pass
-                flag_file.unlink(missing_ok=True)
-                if paths:
-                    app.show_with_paths(paths)
-                else:
-                    app.show_window()
+            if event:
+                kernel32.WaitForSingleObject(event, 1000)
+            else:
+                time.sleep(0.3)
+            requests = drain_launch_requests()
+            if not requests:
+                continue
+            # Окно показываем сразу, а пути от «пачки» процессов собираем чуть позже.
+            app.show_window()
+            time.sleep(LAUNCH_BURST_SECONDS)
+            requests += drain_launch_requests()
+            merged = merge_launch_requests(requests)
+            app.handle_launch_request(merged["paths"], merged["run"])
         except Exception:
-            pass
-        time.sleep(0.3)
+            logger.exception("Ошибка обработки запроса второго экземпляра")
+            time.sleep(0.3)
 
 
 # ─── Хоткей через RegisterHotKey ─────────────────────────────────────────────
@@ -416,7 +548,10 @@ class JSBridge:
         cfg = app.cfg
         caps = cfg.get("capabilities", {})
         wl = cfg.get("whitelist_roots") or cfg_module.get_whitelist_defaults()
+        app.ui_ready.set()
+        notice, app.startup_notice = app.startup_notice, None
         return {
+            "startup_notice": notice,
             "model": cfg.get("model", "qwen3-vl:2b"),
             "animations": cfg.get("animations", True),
             "theme": cfg.get("theme", "system"),
@@ -479,7 +614,9 @@ class JSBridge:
         settings = dict(self.app.cfg)
         try:
             import context_menu
-            settings["context_menu_enabled"] = context_menu.check_status()["all_installed"]
+            settings["context_menu_enabled"] = context_menu.check_status(
+                quick_commands=self.app.cfg.get("quick_commands", [])
+            )["all_installed"]
         except Exception:
             logger.exception("Не удалось проверить контекстное меню Проводника")
         return settings
@@ -510,14 +647,21 @@ class JSBridge:
                 self.app.set_autostart(bool(value))
             elif key == "context_menu_enabled":
                 import context_menu
+                commands = self.app.cfg.get("quick_commands", [])
                 if bool(value):
-                    ok, _ = context_menu.install()
+                    ok, _ = context_menu.install(quick_commands=commands)
                 else:
-                    ok, _ = context_menu.uninstall()
+                    ok, _ = context_menu.uninstall(quick_commands=previous_cfg.get("quick_commands", []))
                 if not ok:
                     if bool(value):
-                        context_menu.uninstall()
+                        context_menu.uninstall(quick_commands=commands)
                     raise RuntimeError("Не удалось полностью изменить контекстное меню Проводника")
+            elif key == "quick_commands":
+                # Подменю Проводника строится из команд с menu=True — обновляем его.
+                import context_menu
+                old = previous_cfg.get("quick_commands", [])
+                if context_menu.check_status(quick_commands=old)["installed_count"]:
+                    context_menu.install(quick_commands=value)
             if key == "auto_hardware":
                 self.app.apply_hardware_mode("auto" if value else "manual")
             elif key == "hardware_mode":
@@ -634,6 +778,8 @@ class JSBridge:
         threading.Thread(target=run, daemon=True).start()
 
     def set_hotkey(self, mods: list, key: str) -> dict:
+        if not self.app.cfg.get("hotkeys_enabled", False):
+            return {"ok": False, "error": "Глобальные горячие клавиши отключены (hotkeys_enabled в config.json)."}
         error = validate_hotkey(mods, key)
         if error:
             return {"ok": False, "error": error}
@@ -660,41 +806,11 @@ class JSBridge:
         cmds = self.app.cfg.get("quick_commands", [])
         if not isinstance(idx, int) or not 0 <= idx < len(cmds):
             return {"ok": False, "error": "Быстрая команда не найдена."}
-        cmd = cmds[idx]
-        prompt = str(cmd.get("prompt", ""))
-        # Подставляем плейсхолдеры
-        ctx_text = ""
-        selection_text = ""
-        file_paths: list[str] = []
-        context_payloads: list[dict[str, Any]] = []
-        for chip_id, chip in self.app.context_chips.items():
-            info = context_module.ContextInfo(**chip) if isinstance(chip, dict) else chip
-            ctx_text += context_module.context_to_prompt_block(info)
-            context_payloads.append({
-                "id": chip_id,
-                "type": info.type,
-                "summary": info.summary,
-                "items": info.items,
-                "truncated": info.truncated,
-                "screenshot_b64": info.screenshot_b64,
-                "window_title": info.window_title,
-                "process_name": info.process_name,
-            })
-            if getattr(info, "type", "") == "text":
-                selection_text += "\n".join(str(item.get("content", "")) for item in info.items or [])
-            if getattr(info, "type", "") == "files":
-                file_paths.extend(str(item) for item in (info.items or []) if isinstance(item, (str, Path)))
-        prompt = prompt.replace("{context}", ctx_text)
-        prompt = prompt.replace("{selection}", selection_text or ctx_text)
-        prompt = prompt.replace("{files}", "\n".join(file_paths)).strip()
-        if not prompt:
-            return {"ok": False, "error": f"У команды «{cmd.get('name', 'Без названия')}» не задан текст запроса."}
-        self.app.send_message(
-            prompt,
-            context_payloads,
-            deep_thinking=bool(cmd.get("deep_thinking", False)),
-        )
-        return {"ok": True}
+        return self.app.run_quick_command(cmds[idx], list(self.app.context_chips.items()))
+
+    def save_response(self, text: str) -> dict:
+        """«Сохранить»: записать ответ в Markdown-файл рядом с исходными файлами."""
+        return self.app.save_response(text)
 
     def paste_to_source_window(self, text: str) -> None:
         self.app.paste_to_source_window(text)
@@ -945,10 +1061,15 @@ class ContextAIApp:
         self.context_chips: dict[str, Any] = {}  # id -> ContextInfo
         self.source_hwnd = 0  # HWND окна, из которого вызвали утилиту
         self._js_queue: queue.Queue = queue.Queue()
+        self.ui_ready = threading.Event()   # JS загрузился и запросил состояние
+        self.pending_run: Optional[str] = None
+        self.startup_notice: Optional[str] = None
+        self.last_save_dir: Optional[str] = None  # куда «Сохранить» кладёт ответ
+        self._last_warmup = 0.0
         self._confirm_lock = threading.Lock()
         self._confirm_seq = 0
         self._pending_confirm: Optional[dict] = None
-        self._window_position = (self._center_x() - 340, self._center_y_top() - 210)
+        self._window_position = (self._center_x() - 340, self._center_y_top() - IDLE_WINDOW_HEIGHT // 2)
 
     def apply_hardware_mode(self, mode: str) -> None:
         """Применить авто/eco/max или оставить параметры под ручным контролем."""
@@ -980,8 +1101,8 @@ class ContextAIApp:
         self.window = webview.create_window(
             title="ContextAI",
             url=url,
-            width=680,
-            height=420,
+            width=IDLE_WINDOW_WIDTH,
+            height=IDLE_WINDOW_HEIGHT,
             x=self._window_position[0],
             y=self._window_position[1],
             resizable=True,
@@ -992,7 +1113,7 @@ class ContextAIApp:
             background_color=WINDOW_BACKGROUND_COLOR,
             js_api=JSBridge(self),
             hidden=True,
-            min_size=(480, 320),
+            min_size=(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
         )
         self.window.events.closed += self._on_window_closed
 
@@ -1016,6 +1137,109 @@ class ContextAIApp:
         if self.window:
             self.window.show()
             self._js("document.getElementById('prompt-input')?.focus()")
+        self.warmup_model()
+
+    def warmup_model(self) -> None:
+        """Начать загрузку модели, пока пользователь смотрит на окно (не чаще раза в 30 с)."""
+        if self.current_agent is not None or self.needs_setup or time.monotonic() - self._last_warmup < 30:
+            return
+        self._last_warmup = time.monotonic()
+        threading.Thread(target=agent_module.Agent(self.cfg).warmup, daemon=True, name="warmup").start()
+
+    def handle_launch_request(self, paths: list[str], run: Optional[str] = None) -> None:
+        """Запрос из меню Проводника/второго экземпляра: показать окно, добавить пути, выполнить действие."""
+        paths = list(paths or [])
+        if self.needs_setup:
+            for p in paths:
+                if p not in self.pending_paths:
+                    self.pending_paths.append(p)
+            self.pending_run = run or self.pending_run
+            self.show_window()
+            return
+        chip = self.show_with_paths(paths) if paths else None
+        if not paths:
+            self.show_window()
+        if not run or run == "ask":
+            return
+        cmd = next((c for c in self.cfg.get("quick_commands", []) if c.get("id") == run), None)
+        if not cmd:
+            self._toast(f"Действие «{run}» не найдено в быстрых командах.")
+            return
+        if chip is None and paths:
+            return  # пути не найдены — тост уже показан
+        chips = [(chip["id"], self.context_chips[chip["id"]])] if chip else []
+        result = self.run_quick_command(cmd, chips)
+        if not result.get("ok"):
+            self._toast(result.get("error", "Не удалось выполнить действие."))
+
+    def run_quick_command(self, cmd: dict, chips: list[tuple[str, Any]]) -> dict:
+        """Подставить контекст в шаблон быстрой команды и запустить генерацию."""
+        prompt = str(cmd.get("prompt", ""))
+        ctx_text = ""
+        selection_text = ""
+        file_paths: list[str] = []
+        context_payloads: list[dict[str, Any]] = []
+        for chip_id, chip in chips:
+            info = context_module.ContextInfo(**chip) if isinstance(chip, dict) else chip
+            ctx_text += context_module.context_to_prompt_block(info)
+            context_payloads.append({
+                "id": chip_id, "type": info.type, "summary": info.summary, "items": info.items,
+                "truncated": info.truncated, "screenshot_b64": info.screenshot_b64,
+                "window_title": info.window_title, "process_name": info.process_name,
+            })
+            if info.type == "text":
+                selection_text += "\n".join(str(item.get("content", "")) for item in info.items or [])
+            if info.type == "files":
+                file_paths.extend(str(item) for item in (info.items or []) if isinstance(item, (str, Path)))
+
+        if "{files_content}" in prompt:
+            if not file_paths:
+                return {"ok": False, "error": f"Для «{cmd.get('name', 'команды')}» выберите файлы или папку."}
+            block, count = context_module.build_annotation_block(file_paths)
+            if not count:
+                return {"ok": False, "error": "В выбранном нет файлов для аннотации."}
+            prompt = prompt.replace("{files_content}", block)
+            # Содержимое уже в запросе — список имён из чипа не дублируем.
+            context_payloads = []
+        prompt = prompt.replace("{context}", ctx_text)
+        prompt = prompt.replace("{selection}", selection_text or ctx_text)
+        prompt = prompt.replace("{files}", "\n".join(file_paths)).strip()
+        if not prompt:
+            return {"ok": False, "error": f"У команды «{cmd.get('name', 'Без названия')}» не задан текст запроса."}
+
+        self.last_save_dir = None
+        if cmd.get("saveable") and file_paths:
+            first = Path(file_paths[0])
+            self.last_save_dir = str(first if first.is_dir() else first.parent)
+        self.send_message(
+            prompt,
+            context_payloads,
+            deep_thinking=bool(cmd.get("deep_thinking", False)),
+            disable_tools=cmd.get("tools") is False,
+            display_text=cmd.get("name"),
+            saveable=bool(self.last_save_dir),
+        )
+        return {"ok": True}
+
+    def save_response(self, text: str) -> dict:
+        target_dir = self.last_save_dir
+        if not target_dir or not str(text or "").strip():
+            return {"ok": False, "error": "Нечего сохранять."}
+        folder = Path(target_dir)
+        if not folder.is_dir():
+            return {"ok": False, "error": f"Папка недоступна: {folder}"}
+        # Никогда не перезаписываем: «Аннотации.md», «Аннотации (2).md», …
+        candidate = folder / "Аннотации.md"
+        index = 2
+        while candidate.exists():
+            candidate = folder / f"Аннотации ({index}).md"
+            index += 1
+        try:
+            with candidate.open("x", encoding="utf-8", newline="\n") as f:
+                f.write(str(text).rstrip() + "\n")
+        except OSError as exc:
+            return {"ok": False, "error": f"Не удалось сохранить: {exc}"}
+        return {"ok": True, "path": str(candidate), "name": candidate.name}
 
     def resize_window(self, width: int, height: int) -> None:
         """Resize while keeping the frameless window inside the primary screen."""
@@ -1027,11 +1251,25 @@ class ContextAIApp:
                 scale = user32.GetDpiForSystem() / 96
             except Exception:
                 scale = 1
-            max_width = max(480, round(user32.GetSystemMetrics(0) / scale))
-            max_height = max(320, round(user32.GetSystemMetrics(1) / scale))
-            safe_width = max(480, min(int(width), max_width))
-            safe_height = max(320, min(int(height), max_height))
+            # Рабочая область без панели задач (SPI_GETWORKAREA), в логических пикселях.
+            work = ctypes.wintypes.RECT()
+            if not user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(work), 0):
+                work.left, work.top = 0, 0
+                work.right, work.bottom = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+            area_top, area_bottom = round(work.top / scale), round(work.bottom / scale)
+            max_width = max(MIN_WINDOW_WIDTH, round((work.right - work.left) / scale))
+            max_height = max(MIN_WINDOW_HEIGHT, area_bottom - area_top)
+            if not width:
+                # Подгонка только по высоте: ширину берём у самого окна, а не из
+                # window.innerWidth WebView (он может отличаться от размера окна).
+                width = self.window.width or IDLE_WINDOW_WIDTH
+            safe_width = max(MIN_WINDOW_WIDTH, min(int(width), max_width))
+            safe_height = max(MIN_WINDOW_HEIGHT, min(int(height), max_height))
             self.window.resize(safe_width, safe_height)
+            # Окно растёт вниз под ответ — не даём ему уйти за панель задач.
+            x, y = self.get_window_position().values()
+            if y + safe_height > area_bottom:
+                self.move_window(x, max(area_top, area_bottom - safe_height))
         except (TypeError, ValueError, OSError) as exc:
             logger.warning("Не удалось изменить размер окна: %s", exc)
 
@@ -1065,11 +1303,11 @@ class ContextAIApp:
         except (TypeError, ValueError, OSError) as exc:
             logger.warning("Не удалось переместить окно: %s", exc)
 
-    def show_with_paths(self, paths: list[str]) -> None:
+    def show_with_paths(self, paths: list[str]) -> Optional[dict]:
         """Показать окно с добавлением переданных файлов/папок в чипы контекста."""
         if not paths:
             self.show_window()
-            return
+            return None
 
         if self.needs_setup:
             # Сохраняем пути, пока идёт начальная настройка (не теряем их)
@@ -1077,7 +1315,7 @@ class ContextAIApp:
                 if p not in self.pending_paths:
                     self.pending_paths.append(p)
             self.show_window()
-            return
+            return None
 
         self.show_window()
 
@@ -1100,7 +1338,7 @@ class ContextAIApp:
             self._js(f"window.showToast && window.showToast({safe_msg})")
 
         if not valid_paths:
-            return
+            return None
 
         chip_id = str(time.time_ns())
         count = len(valid_paths)
@@ -1120,20 +1358,18 @@ class ContextAIApp:
         }
         js_ctx = json.dumps(ctx_dict, ensure_ascii=False)
 
-        def _push():
-            time.sleep(0.15)
-            self._js(f"window.onContext && window.onContext({js_ctx})")
-
-        threading.Thread(target=_push, daemon=True).start()
+        self._js(f"window.onContext && window.onContext({js_ctx})")
+        return ctx_dict
 
     def flush_pending_paths(self) -> None:
         """Переносит отложенные пути в контекст и передает в UI."""
-        if not self.pending_paths:
+        if not self.pending_paths and not self.pending_run:
             return
         self.needs_setup = False
-        to_send = list(self.pending_paths)
+        to_send, run = list(self.pending_paths), self.pending_run
         self.pending_paths.clear()
-        self.show_with_paths(to_send)
+        self.pending_run = None
+        self.handle_launch_request(to_send, run)
 
     def hide_window(self) -> None:
         if self.window:
@@ -1187,11 +1423,13 @@ class ContextAIApp:
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, run_key_path) as key:
             value_name = "ContextAI"
             if enabled:
-                if getattr(sys, "frozen", False):
-                    command = subprocess.list2cmdline([sys.executable])
-                else:
-                    command = subprocess.list2cmdline([sys.executable, str(Path(__file__).resolve())])
-                winreg.SetValueEx(key, value_name, 0, winreg.REG_SZ, command)
+                command = autostart_command()
+                try:
+                    current, _ = winreg.QueryValueEx(key, value_name)
+                except OSError:
+                    current = None
+                if current != command:
+                    winreg.SetValueEx(key, value_name, 0, winreg.REG_SZ, command)
             else:
                 try:
                     winreg.DeleteValue(key, value_name)
@@ -1201,12 +1439,8 @@ class ContextAIApp:
     # ── Хоткей ───────────────────────────────────────────────────────────────
     def on_hotkey(self) -> None:
         """Обработчик нажатия основного хоткея."""
-        # Прогрев модели
-        if self.current_agent is None:
-            warmup_agent = agent_module.Agent(self.cfg)
-            threading.Thread(
-                target=warmup_agent.warmup, daemon=True
-            ).start()
+        # Прогрев модели параллельно с захватом контекста
+        self.warmup_model()
 
         # Захватываем контекст ДО показа окна
         with_screenshot = self.cfg.get("see_window_default", False)
@@ -1246,7 +1480,9 @@ class ContextAIApp:
         self._js(f"window.onContext && window.onContext({json.dumps(ctx_dict)})")
 
     # ── Отправка сообщения ───────────────────────────────────────────────────
-    def send_message(self, text: str, context_chips: list, deep_thinking: bool | None = None) -> None:
+    def send_message(self, text: str, context_chips: list, deep_thinking: bool | None = None,
+                     disable_tools: bool = False, display_text: str | None = None,
+                     saveable: bool = False) -> None:
         """Запускаем агентный цикл в отдельном потоке."""
         if not text.strip():
             return
@@ -1254,7 +1490,8 @@ class ContextAIApp:
         # Подготавливаем messages для Ollama
         messages = self._build_messages(text, context_chips)
 
-        self._js("window.onGenerationStart && window.onGenerationStart()")
+        start_info = json.dumps({"title": display_text, "saveable": bool(saveable)}, ensure_ascii=False)
+        self._js(f"window.onGenerationStart && window.onGenerationStart({start_info})")
 
         active_context_paths: list[str] = []
         for chip in (context_chips or []):
@@ -1278,6 +1515,8 @@ class ContextAIApp:
         agent_cfg["active_context_paths"] = active_context_paths
         if deep_thinking is not None:
             agent_cfg["deep_thinking"] = bool(deep_thinking)
+        if disable_tools:
+            agent_cfg["disable_tools"] = True
         agent = agent_module.Agent(agent_cfg)
         self.current_agent = agent
 
@@ -1762,6 +2001,8 @@ def main() -> int:
     parser.add_argument("--no-ui", action="store_true")
     parser.add_argument("--doctor", action="store_true", help="Диагностика окружения Python и зависимостей")
     parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--run", default=None, help="Сразу выполнить действие (id быстрой команды) над путями")
+    parser.add_argument("--tray", action="store_true", help="Запуск в трей без показа окна (автозапуск)")
     parser.add_argument("paths", nargs="*", help="Файлы или папки для контекста")
     args = parser.parse_args()
 
@@ -1796,11 +2037,17 @@ def main() -> int:
         return 0
 
     # Полноценный запуск с UI
-    if not ensure_single_instance(args.paths):
+    if not ensure_single_instance(args.paths, args.run):
         logger.info("Уже запущен — сигнализируем первому экземпляру")
         return 0
 
     app = ContextAIApp(cfg, debug=args.debug, initial_paths=args.paths)
+    app.pending_run = args.run
+    if cfg.get("autostart"):
+        try:
+            app.set_autostart(True)  # обновит путь, если программа переехала
+        except Exception:
+            logger.exception("Не удалось обновить запись автозапуска")
 
     # Проверяем нужен ли setup
     port = cfg.get("ollama_port", 11434)
@@ -1809,22 +2056,31 @@ def main() -> int:
     has_model = om.model_exists(cfg.get("model", "qwen3-vl:2b"), port) if has_server else False
     app.needs_setup = not (has_server and has_model)
 
-    # Запускаем хоткей
-    app.hotkey_thread = HotkeyThread(app)
-    app.hotkey_thread.start()
-    if not app.hotkey_thread.registration_ready.wait(timeout=5.0):
-        app.hotkey_registered = False
-        app.hotkey_error = "Обработчик горячей клавиши не ответил за 5 секунд."
-        logger.error(app.hotkey_error)
+    # Глобальные хоткеи по умолчанию выключены: ContextAI вызывается из меню
+    # Проводника и из трея. Включаются ключом hotkeys_enabled в config.json.
+    hotkeys_enabled = bool(cfg.get("hotkeys_enabled", False))
+    if hotkeys_enabled:
+        app.hotkey_thread = HotkeyThread(app)
+        app.hotkey_thread.start()
+        if not app.hotkey_thread.registration_ready.wait(timeout=5.0):
+            app.hotkey_registered = False
+            app.hotkey_error = "Обработчик горячей клавиши не ответил за 5 секунд."
+            logger.error(app.hotkey_error)
+    else:
+        logger.info("Глобальные горячие клавиши отключены (вызов через меню ПКМ и трей)")
 
-    # Создаем трей после получения результата регистрации хоткея.
     setup_tray(app)
 
     # Фоновый наблюдатель флага второго экземпляра
     threading.Thread(target=_watch_show_flag, args=(app,), daemon=True).start()
 
-    # Если хоткей не удалось зарегистрировать, показываем окно и уведомляем пользователя
-    if not app.hotkey_registered:
+    # Если хоткей не удалось зарегистрировать, показываем окно и уведомляем пользователя.
+    # При автозапуске (--tray) окно не навязываем: сообщение покажется при первом открытии.
+    if not hotkeys_enabled:
+        pass
+    elif not app.hotkey_registered and args.tray:
+        app.startup_notice = app.hotkey_error
+    elif not app.hotkey_registered:
         def _notify_hotkey_failed():
             time.sleep(0.6)
             app.show_window()
@@ -1865,10 +2121,11 @@ def main() -> int:
                 app.run_setup()
         threading.Thread(target=_bg_check, daemon=True).start()
 
-        if args.paths:
+        if args.paths or args.run:
             def _delayed_paths():
-                time.sleep(0.8)
-                app.flush_pending_paths()
+                app.ui_ready.wait(timeout=10)
+                app.handle_launch_request(app.pending_paths, app.pending_run)
+                app.pending_paths, app.pending_run = [], None
             threading.Thread(target=_delayed_paths, daemon=True).start()
 
     # Запуск pywebview (блокирующий вызов)

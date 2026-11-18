@@ -40,6 +40,13 @@ else:
     DATA_DIR: Path = USER_ROAMING_DIR
     SKILLS_DIR: Path = DATA_DIR / "skills"
 
+# Межпроцессный сигнал «покажи окно» (второй экземпляр → первый). Путь не
+# зависит от portable-режима: экземпляр из dist\*.exe и dev-запуск из исходников
+# пишут данные в разные папки, но должны находить друг друга, раз мьютекс общий.
+_ipc_base = os.environ.get("LOCALAPPDATA")
+IPC_DIR: Path = (Path(_ipc_base) if _ipc_base else Path.home() / "AppData" / "Local") / "ContextAI"
+SHOW_FLAG_FILE: Path = IPC_DIR / "show_window.flag"
+
 CONFIG_FILE: Path = DATA_DIR / "config.json"
 CONFIG_BACKUP: Path = DATA_DIR / "config.backup.json"
 HISTORY_DB: Path = DATA_DIR / "history.db"
@@ -51,7 +58,23 @@ RUNTIME_DIR: Path = USER_LOCAL_DIR / "runtime" / "ollama"
 PROMPT_SKILLS_DIR: Path = SKILLS_DIR / "installed"
 EXTENSION_LIBRARY_DIR: Path = SKILLS_DIR / "library"
 
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 3
+
+ANNOTATE_COMMAND: dict[str, Any] = {
+    "id": "annotate",
+    "name": "Аннотация к файлам",
+    "prompt": (
+        "Составь аннотацию к каждому файлу из контекста: 1–2 предложения о том, что в нём и зачем он. "
+        "Формат — markdown-список «**имя файла** — аннотация», в том же порядке. "
+        "Если содержимое не текстовое, опирайся на имя и тип и допиши «(по имени)». "
+        "В конце одной строкой — общий вывод о папке.\n\n{files_content}"
+    ),
+    "key": "1",
+    "deep_thinking": False,
+    "tools": False,
+    "menu": True,
+    "saveable": True,
+}
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "schema_version": CURRENT_SCHEMA_VERSION,
@@ -68,7 +91,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "theme": "system",  # system / dark / light
     "animations": True,
     "hide_on_focus_loss": True,
-    "autostart": False,
+    "autostart": True,  # висим в трее: окно открывается мгновенно
     "see_window_default": False,
     "history_enabled": True,
     "history_max_dialogs": 50,
@@ -94,17 +117,24 @@ DEFAULT_CONFIG: dict[str, Any] = {
     ),
     "tools_modify_enabled": False,
     "whitelist_roots": [],  # будет заполнен при первом запуске
+    # id — стабильный идентификатор: на него ссылаются пункты меню Проводника
+    # (--run <id>). menu=True — команда показывается в подменю ПКМ.
     "quick_commands": [
-        {"name": "Кратко опиши", "prompt": "Кратко опиши: {context}", "key": "1"},
-        {"name": "Исправь ошибки", "prompt": "Исправь ошибки в тексте: {selection}", "key": "2"},
-        {"name": "Объясни код", "prompt": "Объясни этот код: {selection}", "key": "3"},
-        {"name": "Переведи на русский", "prompt": "Переведи на русский: {selection}", "key": "4"},
-        {"name": "Что на экране?", "prompt": "Что изображено на этом скриншоте?", "key": "5"},
+        ANNOTATE_COMMAND,
+        {"id": "summary", "name": "Кратко опиши", "prompt": "Кратко опиши: {context}", "key": "2", "menu": True},
+        {"id": "fix", "name": "Исправь ошибки", "prompt": "Исправь ошибки в тексте: {selection}", "key": "3"},
+        {"id": "explain", "name": "Объясни код", "prompt": "Объясни этот код: {selection}", "key": "4"},
+        {"id": "translate", "name": "Переведи на русский", "prompt": "Переведи на русский: {selection}", "key": "5"},
+        {"id": "screen", "name": "Что на экране?", "prompt": "Что изображено на этом скриншоте?", "key": "6"},
     ],
     "skills": [],
     "prompt_skills": [],
     "extension_library_path": str(EXTENSION_LIBRARY_DIR),
     "mcp_servers": [],
+    # Не держать модель в видеопамяти дольше 5 минут: не мешать другим ИИ-задачам.
+    "share_gpu": True,
+    # Глобальные хоткеи выключены: вызов из меню ПКМ Проводника и из трея.
+    "hotkeys_enabled": False,
     "agent_max_iterations": 8,
     "agent_timeout": 120,
     "max_tool_result_chars": 8000,
@@ -120,6 +150,10 @@ def _ensure_dirs() -> None:
 
 def _migrate(data: dict[str, Any]) -> dict[str, Any]:
     """Применяем миграции схемы конфига."""
+    try:
+        version = int(data.get("schema_version", 0))
+    except (TypeError, ValueError):
+        version = 0
     # Глобальный хоткей без Ctrl/Alt перехватывает клавишу во всех программах
     # (а старый код превращал ',' в PrintScreen) — возвращаем значение по умолчанию.
     for hk_key in ("hotkey", "hotkey_screenshot"):
@@ -150,8 +184,44 @@ def _migrate(data: dict[str, Any]) -> dict[str, Any]:
     else:
         data["extension_library_path"] = str(EXTENSION_LIBRARY_DIR)
 
+    if version < 3:
+        # v3: вызов только через меню ПКМ — глобальные хоткеи не перехватываем.
+        data["hotkeys_enabled"] = False
+
+    if version < 2:
+        _migrate_quick_commands_v2(data)
+        # v2: программа живёт в трее, чтобы окно открывалось мгновенно
+        # (модель при этом не держится в памяти — см. share_gpu).
+        data["autostart"] = True
+
     data["schema_version"] = CURRENT_SCHEMA_VERSION
     return data
+
+
+def _migrate_quick_commands_v2(data: dict[str, Any]) -> None:
+    """v2: у быстрых команд появились id; добавляем «Аннотацию к файлам»."""
+    commands = data.get("quick_commands")
+    if not isinstance(commands, list):
+        return
+    known_ids = {cmd["name"]: cmd["id"] for cmd in DEFAULT_CONFIG["quick_commands"]}
+    used: set[str] = set()
+    for index, cmd in enumerate(commands):
+        if not isinstance(cmd, dict):
+            continue
+        cmd_id = cmd.get("id") or known_ids.get(cmd.get("name", "")) or f"cmd{index + 1}"
+        while cmd_id in used:
+            cmd_id = f"{cmd_id}_{index + 1}"
+        cmd["id"] = cmd_id
+        used.add(cmd_id)
+        if cmd_id == "summary":
+            cmd.setdefault("menu", True)
+    if "annotate" not in used:
+        commands.insert(0, copy.deepcopy(ANNOTATE_COMMAND))
+        # Освобождаем клавишу «1» для аннотации, сдвигая цифровые клавиши остальных.
+        for cmd in commands[1:]:
+            key = str(cmd.get("key", ""))
+            if key.isdigit() and len(key) == 1:
+                cmd["key"] = str(int(key) + 1) if key != "9" else ""
 
 
 def load() -> dict[str, Any]:

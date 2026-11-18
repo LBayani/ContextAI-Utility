@@ -8,7 +8,7 @@
   <meta http-equiv="Content-Security-Policy"
         content="script-src 'self' 'unsafe-eval' file: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'" />
   <title>ContextAI</title>
-  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="style.css?v=2.2" />
   <!-- Vendor: подгружаются локально -->
   <script src="vendor/marked.min.js"></script>
   <link rel="stylesheet" href="vendor/highlight.min.css" />
@@ -41,63 +41,67 @@
 <!-- ══ ГЛАВНОЕ ОКНО ══════════════════════════════════════════════════════════ -->
 <div id="main-screen" class="hidden">
 
-  <div class="window-drag-handle" title="Перетащите, чтобы переместить окно">
-    <span class="window-brand"><span class="brand-spark">✦</span> ContextAI</span>
-    <span class="drag-hint" aria-hidden="true">Переместить ···</span>
-    <button class="window-tray-btn" type="button" title="Свернуть ContextAI в трей" aria-label="Свернуть ContextAI в трей">×</button>
+  <!-- Верхняя строка: перетаскивание, контекст и все кнопки окна -->
+  <div class="window-drag-handle topbar" title="Перетащите, чтобы переместить окно">
+    <span class="window-brand" id="model-label" title="ContextAI"><span class="brand-spark">✦</span></span>
+    <div id="context-chips" class="context-chips"></div>
+    <div class="topbar-actions">
+      <button id="think-toggle-btn" class="icon-btn small" type="button" title="Глубокое рассуждение (медленнее)">🧠</button>
+      <button id="screenshot-btn" class="icon-btn small" type="button" title="Прикладывать снимок окна">👁</button>
+      <button id="pin-btn" class="icon-btn small" type="button" title="Не скрывать окно">📌</button>
+      <button id="settings-btn" class="icon-btn small" type="button" title="Настройки (Ctrl+,)">⚙</button>
+      <button class="window-tray-btn" type="button" title="Скрыть (Esc)" aria-label="Скрыть окно">×</button>
+    </div>
   </div>
-
-  <!-- Чипы контекста -->
-  <div id="context-chips" class="context-chips"></div>
 
   <!-- Поле ввода -->
   <div class="input-row" id="input-row">
     <textarea
       id="prompt-input"
       class="prompt-input"
-      placeholder="Спроси что-нибудь…"
+      placeholder="Спроси что-нибудь… (цифра — быстрая команда)"
       rows="1"
       autofocus
     ></textarea>
-    <button id="stop-btn" class="stop-btn" type="button" title="Остановить генерацию" aria-label="Остановить генерацию">
-      <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+    <button id="stop-btn" class="stop-btn" type="button" title="Остановить (Esc)" aria-label="Остановить генерацию">
+      <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
         <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/>
       </svg>
     </button>
-    <button id="send-btn" class="send-btn" title="Отправить (Enter)">
-      <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+    <button id="send-btn" class="send-btn" type="button" title="Отправить (Enter)">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
         <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/>
       </svg>
     </button>
   </div>
 
-  <!-- Прогресс-полоса под полем ввода -->
   <div id="progress-bar" class="progress-bar hidden"></div>
 
-  <!-- Быстрые команды -->
+  <!-- Быстрые команды: одна строка; в режиме ответа скрыты (цифры работают) -->
   <div id="quick-commands" class="quick-commands"></div>
 
   <!-- Ответ -->
   <div id="response-area" class="response-area hidden">
-
-    <!-- Рассуждение (думаю) -->
-    <div id="think-block" class="think-block hidden">
-      <div class="think-header" id="think-header">
-        <span class="think-dot"></span>
-        <span id="think-label">Думаю…</span>
-        <button class="think-toggle" id="think-toggle">▾</button>
-      </div>
-      <div id="think-content" class="think-content"></div>
+    <div class="response-toolbar" id="response-actions">
+      <span id="response-title" class="response-title"></span>
+      <span id="speed-label" class="speed-label"></span>
+      <button class="action-btn primary hidden" id="save-response-btn" type="button" title="Сохранить в «Аннотации.md» рядом с файлами (Ctrl+S)">Сохранить</button>
+      <button class="action-btn" id="copy-response-btn" type="button" title="Копировать ответ (Ctrl+Shift+C)">Копировать</button>
+      <button class="action-btn" id="paste-response-btn" type="button" title="Вставить ответ в окно, откуда вызвали ContextAI">Вставить</button>
+      <button class="action-btn" id="replace-response-btn" type="button" title="Заменить выделенный текст ответом">Заменить</button>
+      <button class="action-btn icon" id="new-query-btn" type="button" title="Закрыть ответ">✕</button>
     </div>
 
-    <!-- Текст ответа -->
-    <div id="response-text" class="response-text"></div>
-
-    <!-- Действия над ответом -->
-    <div class="response-actions" id="response-actions">
-      <button class="action-btn" id="copy-response-btn">Копировать</button>
-      <button class="action-btn" id="paste-response-btn">Вставить в окно</button>
-      <button class="action-btn" id="replace-response-btn">Заменить выделенное</button>
+    <div class="response-scroll" id="response-scroll">
+      <div id="think-block" class="think-block hidden">
+        <div class="think-header" id="think-header">
+          <span class="think-dot"></span>
+          <span id="think-label">Думаю…</span>
+          <button class="think-toggle" id="think-toggle" type="button">▾</button>
+        </div>
+        <div id="think-content" class="think-content"></div>
+      </div>
+      <div id="response-text" class="response-text"></div>
     </div>
   </div>
 
@@ -106,20 +110,8 @@
     <div class="confirm-title">Подтверждение действия</div>
     <pre id="confirm-message" class="confirm-message"></pre>
     <div class="confirm-actions">
-      <button id="confirm-ok-btn" class="btn-confirm">Выполнить</button>
-      <button id="confirm-cancel-btn" class="btn-cancel">Отмена</button>
-    </div>
-  </div>
-
-  <!-- Нижняя строка -->
-  <div class="bottom-bar">
-    <span id="model-label" class="model-label">qwen3-vl:2b</span>
-    <span id="speed-label" class="speed-label"></span>
-    <div class="bottom-right">
-      <button id="think-toggle-btn" class="icon-btn" title="Глубокое рассуждение">🧠</button>
-      <button id="screenshot-btn" class="icon-btn" title="Видеть окно">👁</button>
-      <button id="settings-btn" class="icon-btn" title="Настройки (Ctrl+,)">⚙</button>
-      <button id="pin-btn" class="icon-btn" title="Закрепить">📌</button>
+      <button id="confirm-ok-btn" class="btn-confirm" type="button">Выполнить</button>
+      <button id="confirm-cancel-btn" class="btn-cancel" type="button">Отмена</button>
     </div>
   </div>
 
@@ -147,6 +139,6 @@
 <!-- ══ ТОСТЫ ═════════════════════════════════════════════════════════════════ -->
 <div id="toast-container" class="toast-container"></div>
 
-<script src="app.js"></script>
+<script src="app.js?v=2.2"></script>
 </body>
 </html>

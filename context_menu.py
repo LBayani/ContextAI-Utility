@@ -20,11 +20,15 @@ except Exception:
     pass
 
 APP_DIR = Path(__file__).resolve().parent
-ICON_PATH = APP_DIR / "ui" / "icon.ico"
+_ICON_CANDIDATES = [APP_DIR / "ui" / "icon.ico"]
+if getattr(sys, "frozen", False):
+    # В сборке PyInstaller __file__ лежит в _internal, а ui\ — рядом с exe.
+    _ICON_CANDIDATES.insert(0, Path(sys.executable).resolve().parent / "ui" / "icon.ico")
+ICON_PATH = next((p for p in _ICON_CANDIDATES if p.exists()), _ICON_CANDIDATES[-1])
 APP_PY = APP_DIR / "app.py"
-EXE_PATH = APP_DIR / "dist" / "ContextAI" / "ContextAI.exe"
 
-MENU_LABEL = "Спросить ContextAI"
+MENU_LABEL = "ContextAI"
+ASK_ACTION = {"id": "ask", "name": "Открыть в ContextAI…"}
 
 TARGETS: list[tuple[str, str, str]] = [
     (r"Software\Classes\*\shell\ContextAI", "%1", "Файлы (*)"),
@@ -38,16 +42,23 @@ def get_command_string(
     py_bin: Path | str | None = None,
     app_py: Path | str | None = None,
     exe_path: Path | str | None = None,
+    run: str | None = None,
 ) -> str:
     """
     Формирует строку команды с надежным экранированием путей, содержащих пробелы и Unicode.
+
+    По умолчанию меню указывает на ту копию приложения, из которой его ставят:
+    собранный exe регистрирует сам себя (без app.py — его внутри сборки нет),
+    запуск из исходников регистрирует pythonw + app.py. Старая сборка в dist\\
+    сама по себе не используется: она может отставать от исходников.
     """
+    run_part = f'--run {run} ' if run else ""
     if exe_path:
         resolved_exe = Path(exe_path).resolve()
         if resolved_exe.exists():
-            return f'"{resolved_exe}" "{param}"'
-    elif py_bin is None and app_py is None and EXE_PATH.exists():
-        return f'"{EXE_PATH.resolve()}" "{param}"'
+            return f'"{resolved_exe}" {run_part}"{param}"'
+    elif py_bin is None and app_py is None and getattr(sys, "frozen", False):
+        return f'"{Path(sys.executable).resolve()}" {run_part}"{param}"'
 
     resolved_app = Path(app_py or APP_PY).resolve()
 
@@ -64,7 +75,7 @@ def get_command_string(
         if sibling_pythonw.exists():
             resolved_py = sibling_pythonw.resolve()
 
-    return f'"{resolved_py}" "{resolved_app}" "{param}"'
+    return f'"{resolved_py}" "{resolved_app}" {run_part}"{param}"'
 
 
 def _get_winreg(winreg_mod: Any = None) -> Any:
@@ -74,42 +85,96 @@ def _get_winreg(winreg_mod: Any = None) -> Any:
     return winreg
 
 
+def menu_actions(quick_commands: list[dict] | None = None) -> list[dict]:
+    """Пункты подменю: быстрые команды с menu=True, затем «Открыть в ContextAI…»."""
+    if quick_commands is None:
+        try:
+            import config
+            quick_commands = config.load().get("quick_commands", [])
+        except Exception:
+            quick_commands = []
+    actions = []
+    for cmd in quick_commands or []:
+        cmd_id = str(cmd.get("id", ""))
+        # id идёт в командную строку — только безопасные символы.
+        if cmd.get("menu") and cmd_id and all(ch.isalnum() or ch in "-_" for ch in cmd_id):
+            actions.append({"id": cmd_id, "name": str(cmd.get("name") or cmd_id)})
+    actions.append(dict(ASK_ACTION))
+    return actions
+
+
+def _action_key(index: int, action_id: str) -> str:
+    # Проводник сортирует подпункты по имени ключа — префикс задаёт порядок.
+    return f"{index:02d}_{action_id}"
+
+
+def _delete_tree(reg: Any, path: str) -> None:
+    """Удалить ключ со всеми подключами (DeleteKey не умеет непустые ключи)."""
+    enum_key = getattr(reg, "EnumKey", None)
+    if enum_key is not None:
+        try:
+            with reg.OpenKey(reg.HKEY_CURRENT_USER, path) as key:
+                children = []
+                index = 0
+                while True:
+                    try:
+                        children.append(enum_key(key, index))
+                    except OSError:
+                        break
+                    index += 1
+        except FileNotFoundError:
+            return
+        for child in children:
+            _delete_tree(reg, f"{path}\\{child}")
+    reg.DeleteKey(reg.HKEY_CURRENT_USER, path)
+
+
 def install(
     winreg_mod: Any = None,
     py_bin: Path | str | None = None,
     app_py: Path | str | None = None,
     exe_path: Path | str | None = None,
+    quick_commands: list[dict] | None = None,
 ) -> tuple[bool, list[str]]:
     """
-    Устанавливает пункт меню для всех поддерживаемых типов в HKCU.
+    Устанавливает подменю «ContextAI ▸ действие» для всех типов в HKCU.
     Возвращает (ok, список успешных описаний).
     """
     reg = _get_winreg(winreg_mod)
     icon_str = str(ICON_PATH) if ICON_PATH.exists() else ""
+    actions = menu_actions(quick_commands)
     installed_targets: list[str] = []
     errors: list[str] = []
 
     for key_path, param, desc in TARGETS:
-        cmd_str = get_command_string(param, py_bin=py_bin, app_py=app_py, exe_path=exe_path)
         try:
-            # Создаем ключ shell\ContextAI
+            # Старый формат (один пункт с command) и прежние подпункты убираем целиком.
+            try:
+                _delete_tree(reg, key_path)
+            except FileNotFoundError:
+                pass
             with reg.CreateKey(reg.HKEY_CURRENT_USER, key_path) as key:
-                reg.SetValueEx(key, "", 0, reg.REG_SZ, MENU_LABEL)
+                reg.SetValueEx(key, "MUIVerb", 0, reg.REG_SZ, MENU_LABEL)
+                reg.SetValueEx(key, "SubCommands", 0, reg.REG_SZ, "")
                 if icon_str:
                     reg.SetValueEx(key, "Icon", 0, reg.REG_SZ, icon_str)
-
-            # Создаем подключ command
-            with reg.CreateKey(reg.HKEY_CURRENT_USER, f"{key_path}\\command") as cmd_key:
-                reg.SetValueEx(cmd_key, "", 0, reg.REG_SZ, cmd_str)
-
+            for index, action in enumerate(actions, 1):
+                action_path = f"{key_path}\\shell\\{_action_key(index, action['id'])}"
+                with reg.CreateKey(reg.HKEY_CURRENT_USER, action_path) as akey:
+                    reg.SetValueEx(akey, "MUIVerb", 0, reg.REG_SZ, action["name"])
+                run = None if action["id"] == "ask" else action["id"]
+                cmd_str = get_command_string(param, py_bin=py_bin, app_py=app_py, exe_path=exe_path, run=run)
+                with reg.CreateKey(reg.HKEY_CURRENT_USER, f"{action_path}\\command") as cmd_key:
+                    reg.SetValueEx(cmd_key, "", 0, reg.REG_SZ, cmd_str)
             installed_targets.append(desc)
         except Exception as exc:
             errors.append(f"{desc}: {exc}")
 
     success = (len(installed_targets) == len(TARGETS)) and (len(errors) == 0)
     if success:
-        print("[УСПЕХ] Пункт «Спросить ContextAI» успешно добавлен в контекстное меню (ПКМ)!")
-        print(f"Зарегистрировано типов: {len(installed_targets)} из {len(TARGETS)}.")
+        print("[УСПЕХ] Подменю «ContextAI» добавлено в контекстное меню (ПКМ)!")
+        print(f"Зарегистрировано типов: {len(installed_targets)} из {len(TARGETS)}; "
+              f"действий: {', '.join(a['name'] for a in actions)}.")
         for t in installed_targets:
             print(f"  ✓ {t}")
     else:
@@ -118,7 +183,7 @@ def install(
     return success, installed_targets
 
 
-def uninstall(winreg_mod: Any = None) -> tuple[bool, list[str]]:
+def uninstall(winreg_mod: Any = None, quick_commands: list[dict] | None = None) -> tuple[bool, list[str]]:
     """
     Удаляет пункт меню из всех веток.
     Возвращает (ok, список очищенных описаний).
@@ -126,42 +191,43 @@ def uninstall(winreg_mod: Any = None) -> tuple[bool, list[str]]:
     reg = _get_winreg(winreg_mod)
     cleaned: list[str] = []
     errors: list[str] = []
+    known_children = ["command"]
+    for index, action in enumerate(menu_actions(quick_commands), 1):
+        child = f"shell\\{_action_key(index, action['id'])}"
+        known_children += [f"{child}\\command", child]
+    known_children.append("shell")
 
     for key_path, _, desc in TARGETS:
-        target_failed = False
         try:
-            reg.DeleteKey(reg.HKEY_CURRENT_USER, f"{key_path}\\command")
+            if getattr(reg, "EnumKey", None) is None:
+                # Реестр без перечисления подключей (моки): удаляем известные подключи.
+                for child in known_children:
+                    try:
+                        reg.DeleteKey(reg.HKEY_CURRENT_USER, f"{key_path}\\{child}")
+                    except FileNotFoundError:
+                        pass
+            _delete_tree(reg, key_path)
+            cleaned.append(desc)
         except FileNotFoundError:
-            pass
-        except Exception as exc:
-            errors.append(f"{desc} (command): {exc}")
-            target_failed = True
-
-        try:
-            reg.DeleteKey(reg.HKEY_CURRENT_USER, key_path)
-        except FileNotFoundError:
-            pass
+            cleaned.append(desc)
         except Exception as exc:
             errors.append(f"{desc}: {exc}")
-            target_failed = True
-
-        if not target_failed:
-            cleaned.append(desc)
 
     success = (len(errors) == 0)
     if success:
-        print("[УСПЕХ] Пункт «Спросить ContextAI» успешно удалён из контекстного меню Проводника.")
+        print("[УСПЕХ] Пункт «ContextAI» удалён из контекстного меню Проводника.")
     else:
         print(f"[ОШИБКА] Ошибки при удалении: {'; '.join(errors)}")
 
     return success, cleaned
 
 
-def check_status(winreg_mod: Any = None) -> dict[str, Any]:
+def check_status(winreg_mod: Any = None, quick_commands: list[dict] | None = None) -> dict[str, Any]:
     """
-    Проверяет статус регистрации всех 3 типов меню.
+    Проверяет статус регистрации всех 3 типов меню (подменю с действиями).
     """
     reg = _get_winreg(winreg_mod)
+    actions = menu_actions(quick_commands)
     results = []
     installed_count = 0
 
@@ -173,18 +239,23 @@ def check_status(winreg_mod: Any = None) -> dict[str, Any]:
             "installed": False,
             "label": None,
             "command": None,
+            "commands": [],
             "error": None,
         }
         try:
             with reg.OpenKey(reg.HKEY_CURRENT_USER, key_path) as k:
-                lbl, _ = reg.QueryValueEx(k, "")
+                try:
+                    lbl, _ = reg.QueryValueEx(k, "MUIVerb")
+                except FileNotFoundError:
+                    lbl, _ = reg.QueryValueEx(k, "")  # старый формат
                 item["label"] = lbl
-
-            with reg.OpenKey(reg.HKEY_CURRENT_USER, f"{key_path}\\command") as ck:
-                cmd, _ = reg.QueryValueEx(ck, "")
-                item["command"] = cmd
-
-            if item["label"] and item["command"]:
+            for index, action in enumerate(actions, 1):
+                path = f"{key_path}\\shell\\{_action_key(index, action['id'])}\\command"
+                with reg.OpenKey(reg.HKEY_CURRENT_USER, path) as ck:
+                    cmd, _ = reg.QueryValueEx(ck, "")
+                item["commands"].append(f"{action['name']}: {cmd}")
+            item["command"] = item["commands"][0] if item["commands"] else None
+            if item["label"] == MENU_LABEL and len(item["commands"]) == len(actions):
                 item["installed"] = True
                 installed_count += 1
         except FileNotFoundError:
@@ -215,7 +286,8 @@ def status(winreg_mod: Any = None) -> int:
         print(f"{status_label:20} : {t['name']}")
         if t["installed"]:
             print(f"      Название:  «{t['label']}»")
-            print(f"      Команда:   {t['command']}")
+            for command in t["commands"]:
+                print(f"      {command}")
         elif t["error"]:
             print(f"      Ошибка:    {t['error']}")
 

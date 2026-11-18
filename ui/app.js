@@ -71,6 +71,8 @@ const state = {
   models: [],
   animationsEnabled: true,
   quickCommands: [],
+  saveable: false,
+  compactHeight: null,   // высота окна до входа в режим ответа
 };
 
 // ── DOM ссылки ────────────────────────────────────────────────────────────────
@@ -100,6 +102,10 @@ const els = {
   copyResponseBtn: $("copy-response-btn"),
   pasteResponseBtn: $("paste-response-btn"),
   replaceResponseBtn: $("replace-response-btn"),
+  saveResponseBtn: $("save-response-btn"),
+  newQueryBtn: $("new-query-btn"),
+  responseTitle: $("response-title"),
+  responseScroll: $("response-scroll"),
 
   confirmPanel: $("confirm-panel"),
   confirmMessage: $("confirm-message"),
@@ -361,12 +367,14 @@ function escapeHtml(str) {
 
 // ── Экран установки ──────────────────────────────────────────────────────────
 function showSetupScreen() {
+  ensureWindowHeight(SETUP_MIN_HEIGHT, "setup");
   els.setup.classList.remove("hidden");
   els.main.classList.add("hidden");
   els.setup.classList.add("window-appear");
 }
 
 function showMainScreen() {
+  if (!els.setup.classList.contains("hidden")) restoreWindowHeight("setup");
   els.setup.classList.add("hidden");
   els.main.classList.remove("hidden");
   els.main.classList.add("window-appear");
@@ -541,23 +549,113 @@ function stopGeneration() {
 
 // ── Ответ (вызывается из Python) ──────────────────────────────────────────────
 
-window.onGenerationStart = function() {
+window.onGenerationStart = function(info = {}) {
   setGenerating(true);
   state.currentResponse = "";
   state.currentThink = "";
   state.thinkStartTime = Date.now();
-  els.responseArea.classList.remove("hidden");
+  state.saveable = !!info.saveable;
+  enterAnswerMode();
+  els.responseTitle.textContent = info.title || "";
+  els.speedLabel.textContent = "";
   els.thinkBlock.classList.add("hidden");
   els.responseText.innerHTML = "";
-  els.responseActions.style.display = "none";
+  setResponseActionsEnabled(false);
 };
 
 window.onToken = function(token) {
+  const scroller = els.responseScroll;
+  // Автопрокрутка, только если пользователь не отмотал ответ вверх.
+  const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40;
   state.currentResponse += token;
   renderMarkdownInto(els.responseText, state.currentResponse);
-  // Плавный скролл вниз
-  els.responseArea.scrollTop = els.responseArea.scrollHeight;
+  if (atBottom) scroller.scrollTop = scroller.scrollHeight;
+  scheduleAutoFit();
 };
+
+// ── Режим ответа и подгонка окна под текст ──────────────────────────────────
+function enterAnswerMode() {
+  if (!els.main.classList.contains("answer-mode")) {
+    state.compactHeight = window.innerHeight;
+    els.main.classList.add("answer-mode");
+  }
+  els.responseArea.classList.remove("hidden");
+}
+
+function exitAnswerMode() {
+  if (state.generating) stopGeneration();
+  els.main.classList.remove("answer-mode");
+  els.responseArea.classList.add("hidden");
+  els.responseText.innerHTML = "";
+  state.currentResponse = "";
+  state.saveable = false;
+  if (state.compactHeight && window.innerHeight > state.compactHeight) {
+    api("resize_window", 0, state.compactHeight);
+  }
+  state.compactHeight = null;
+  els.input.focus();
+}
+
+function setResponseActionsEnabled(enabled) {
+  [els.copyResponseBtn, els.pasteResponseBtn, els.replaceResponseBtn].forEach(btn => { if (btn) btn.disabled = !enabled; });
+  els.saveResponseBtn?.classList.toggle("hidden", !(enabled && state.saveable));
+}
+
+const AUTO_FIT_MAX_SHARE = 0.85;  // не выше 85% экрана
+let autoFitTimer = null;
+function scheduleAutoFit() {
+  if (autoFitTimer) return;
+  autoFitTimer = setTimeout(() => { autoFitTimer = null; autoFitWindow(); }, 120);
+}
+
+/** Растим окно, пока ответ не помещается, — без масштабирования интерфейса. */
+function autoFitWindow() {
+  const scroller = els.responseScroll;
+  if (!scroller || els.responseArea.classList.contains("hidden")) return;
+  const overflow = scroller.scrollHeight - scroller.clientHeight;
+  if (overflow <= 2) return;
+  const maxHeight = Math.round((window.screen.availHeight || 900) * AUTO_FIT_MAX_SHARE);
+  const target = Math.min(maxHeight, window.innerHeight + overflow + 4);
+  if (target > window.innerHeight + 8) api("resize_window", 0, target);
+}
+
+els.newQueryBtn?.addEventListener("click", exitAnswerMode);
+
+els.saveResponseBtn?.addEventListener("click", saveResponse);
+function saveResponse() {
+  if (!state.saveable || !state.currentResponse.trim()) return;
+  Promise.resolve(api("save_response", state.currentResponse)).then(res => {
+    if (res && res.ok) showToast(`Сохранено: ${res.name}`);
+    else showToast(res?.error || "Не удалось сохранить");
+  });
+}
+
+// ── Масштаб текста ответа (Ctrl+колёсико, Ctrl+= / Ctrl+- / Ctrl+0) ─────────
+// Меняем только размер текста ответа, а не масштаб всей страницы WebView.
+const FONT_KEY = "contextai.responseFontSize";
+let responseFontSize = Number(localStorage.getItem(FONT_KEY)) || 14;
+function applyResponseFontSize(size) {
+  responseFontSize = Math.max(10, Math.min(24, size));
+  document.documentElement.style.setProperty("--response-font-size", `${responseFontSize}px`);
+  localStorage.setItem(FONT_KEY, String(responseFontSize));
+}
+applyResponseFontSize(responseFontSize);
+window.addEventListener("wheel", e => {
+  if (!e.ctrlKey) return;
+  e.preventDefault();
+  applyResponseFontSize(responseFontSize + (e.deltaY < 0 ? 1 : -1));
+}, { passive: false });
+document.addEventListener("keydown", e => {
+  if (!e.ctrlKey || e.altKey) return;
+  if (e.key === "=" || e.key === "+") { e.preventDefault(); applyResponseFontSize(responseFontSize + 1); }
+  else if (e.key === "-") { e.preventDefault(); applyResponseFontSize(responseFontSize - 1); }
+  else if (e.key === "0") { e.preventDefault(); applyResponseFontSize(14); }
+  else if (e.code === "KeyS") { e.preventDefault(); saveResponse(); }
+  else if (e.shiftKey && e.code === "KeyC" && state.currentResponse) {
+    e.preventDefault();
+    els.copyResponseBtn?.click();
+  }
+});
 
 window.onThink = function(thinkText) {
   state.currentThink += thinkText;
@@ -568,8 +666,9 @@ window.onThink = function(thinkText) {
 
 window.onGenerationDone = function(stats) {
   setGenerating(false);
-  els.responseActions.style.display = "flex";
+  setResponseActionsEnabled(!!state.currentResponse.trim());
   renderMarkdownInto(els.responseText, state.currentResponse, true);
+  scheduleAutoFit();
 
   // Финализируем блок рассуждений
   if (state.currentThink) {
@@ -588,6 +687,8 @@ window.onGenerationDone = function(stats) {
 
 window.onGenerationError = function(msg) {
   setGenerating(false);
+  setResponseActionsEnabled(!!state.currentResponse.trim());
+  if (!state.currentResponse.trim() && !state.currentThink) exitAnswerMode();
   showToast(msg);
 };
 
@@ -699,11 +800,28 @@ function openSettings() {
     windowBlurTimer = null;
   }
   els.settingsPanel.classList.remove("hidden");
+  // Компактному окну настроек мало места — временно увеличиваем его.
+  ensureWindowHeight(SETTINGS_MIN_HEIGHT, "settings");
   api("get_settings").then(renderSettings);
 }
 
 function closeSettings() {
   els.settingsPanel.classList.add("hidden");
+  restoreWindowHeight("settings");
+}
+
+const SETTINGS_MIN_HEIGHT = 560;
+const SETUP_MIN_HEIGHT = 440;
+const savedHeights = {};
+function ensureWindowHeight(minHeight, reason) {
+  if (window.innerHeight >= minHeight) return;
+  savedHeights[reason] = window.innerHeight;
+  api("resize_window", 0, minHeight);
+}
+function restoreWindowHeight(reason) {
+  const height = savedHeights[reason];
+  delete savedHeights[reason];
+  if (height) api("resize_window", 0, height);
 }
 
 function renderSettings(cfg) {
@@ -778,7 +896,7 @@ function renderSettings(cfg) {
         e.target.disabled = true;
         api("set_model", selectedModel).then(result => {
           if (!result?.ok) throw new Error(result?.error || "Не удалось выбрать модель");
-          els.modelLabel.textContent = result.model;
+          els.modelLabel.title = `ContextAI · ${result.model}`;
           state.settings.model = result.model;
           if (result.capabilities) window.updateModelCapabilities(result.capabilities);
           showToast(`Модель: ${result.model}`);
@@ -826,8 +944,8 @@ function renderSettings(cfg) {
 
   // ── Интеграция с Проводником ───────────────────────────────────────────
   const secExplorer = section("Проводник Windows");
-  secExplorer.appendChild(toggleRow("Открывать ContextAI из меню ПКМ", "context_menu_enabled", cfg,
-    "Добавляет команды для файлов, папок и фона папки. При выборе папки она добавится в контекст текущего чата."));
+  secExplorer.appendChild(toggleRow("Подменю «ContextAI» в Проводнике", "context_menu_enabled", cfg,
+    "ПКМ по файлам, папке или фону папки → действие выполняется сразу. Какие команды показывать — на вкладке «Команды» (флажок ПКМ)."));
   body.appendChild(secExplorer);
 
   // ── Параметры модели ─────────────────────────────────────────────────────
@@ -870,28 +988,34 @@ function renderSettings(cfg) {
     ["system", "Как в Windows"], ["light", "Светлая"], ["dark", "Тёмная"],
   ], cfg, "Тема меняется сразу и сохраняется для следующих запусков."));
 
-  secBehav.appendChild(toggleRow("Автозапуск с Windows", "autostart", cfg));
+  secBehav.appendChild(toggleRow("Запускать с Windows (в трее)", "autostart", cfg,
+    "Окно открывается мгновенно. Модель при этом не загружается заранее."));
+  secBehav.appendChild(toggleRow("Не держать модель в видеопамяти", "share_gpu", cfg,
+    "Освобождать память через 5 минут простоя, чтобы не мешать другим ИИ-задачам. Модель прогревается, когда открывается окно."));
   secBehav.appendChild(toggleRow("Скрывать при потере фокуса", "hide_on_focus_loss", cfg));
   secBehav.appendChild(toggleRow("Анимации", "animations", cfg));
   secBehav.appendChild(toggleRow("Захват экрана по умолчанию", "see_window_default", cfg));
   secBehav.appendChild(toggleRow("Сохранять историю чатов", "history_enabled", cfg));
 
-  // Горячая клавиша
-  const hkRow = document.createElement("div");
-  hkRow.className = "settings-row";
-  hkRow.innerHTML = `<label>Горячая клавиша</label>`;
-  const hkInput = inputEl("text", `${(cfg.hotkey?.modifiers || []).join("+")}+${cfg.hotkey?.key || "space"}`, "");
-  const currentHotkey = hkInput.value;
-  hkInput.readOnly = true;
-  hkInput.addEventListener("focus", () => {
-    hkInput.value = "Нажмите сочетание…";
-  });
-  hkInput.addEventListener("blur", () => {
-    if (hkInput.value === "Нажмите сочетание…") hkInput.value = currentHotkey;
-  });
-  hkInput.addEventListener("keydown", e => captureHotkey(e, hkInput));
-  hkRow.appendChild(hkInput);
-  secBehav.appendChild(hkRow);
+  // Горячая клавиша — только если глобальные хоткеи включены в config.json
+  // (по умолчанию ContextAI вызывается из меню ПКМ и трея).
+  if (cfg.hotkeys_enabled) {
+    const hkRow = document.createElement("div");
+    hkRow.className = "settings-row";
+    hkRow.innerHTML = `<label>Горячая клавиша</label>`;
+    const hkInput = inputEl("text", `${(cfg.hotkey?.modifiers || []).join("+")}+${cfg.hotkey?.key || "space"}`, "");
+    const currentHotkey = hkInput.value;
+    hkInput.readOnly = true;
+    hkInput.addEventListener("focus", () => {
+      hkInput.value = "Нажмите сочетание…";
+    });
+    hkInput.addEventListener("blur", () => {
+      if (hkInput.value === "Нажмите сочетание…") hkInput.value = currentHotkey;
+    });
+    hkInput.addEventListener("keydown", e => captureHotkey(e, hkInput));
+    hkRow.appendChild(hkInput);
+    secBehav.appendChild(hkRow);
+  }
 
   const clearHistoryBtn = btnSm("Очистить историю", "danger", () => {
     api("clear_history");
@@ -927,13 +1051,18 @@ function renderSettings(cfg) {
     const row = document.createElement("div");
     row.className = "quick-cmd-row";
     row.innerHTML = `
-      <input class="settings-input" style="width:38px;text-align:center" value="${escapeHtml(cmd.key || i+1)}" maxlength="3" data-idx="${i}" data-field="key" title="Быстрая клавиша" />
-      <input class="settings-input" style="flex:1" value="${escapeHtml(cmd.name)}" data-idx="${i}" data-field="name" />
-      <input class="settings-input" style="flex:2" value="${escapeHtml(cmd.prompt)}" data-idx="${i}" data-field="prompt" />
-      <select class="settings-input quick-cmd-thinking" data-idx="${i}" data-field="deep_thinking" title="Режим ответа">
-        <option value="false" ${cmd.deep_thinking ? "" : "selected"}>Быстро</option>
-        <option value="true" ${cmd.deep_thinking ? "selected" : ""}>Глубоко</option>
-      </select>
+      <div class="quick-cmd-line">
+        <input class="settings-input quick-cmd-key-input" value="${escapeHtml(cmd.key || "")}" maxlength="1" data-idx="${i}" data-field="key" title="Клавиша в окне" />
+        <input class="settings-input quick-cmd-name" value="${escapeHtml(cmd.name)}" data-idx="${i}" data-field="name" title="Название" />
+        <label class="quick-cmd-flag" title="Показывать в подменю ContextAI в Проводнике">
+          <input type="checkbox" data-idx="${i}" data-field="menu" ${cmd.menu ? "checked" : ""}/> ПКМ
+        </label>
+        <select class="settings-input quick-cmd-thinking" data-idx="${i}" data-field="deep_thinking" title="Режим ответа">
+          <option value="false" ${cmd.deep_thinking ? "" : "selected"}>Быстро</option>
+          <option value="true" ${cmd.deep_thinking ? "selected" : ""}>Глубоко</option>
+        </select>
+      </div>
+      <textarea class="settings-input quick-cmd-prompt" rows="2" data-idx="${i}" data-field="prompt" title="Текст запроса: {context}, {selection}, {files}, {files_content}">${escapeHtml(cmd.prompt)}</textarea>
     `;
     const actions = document.createElement("div");
     actions.className = "quick-cmd-actions";
@@ -941,14 +1070,15 @@ function renderSettings(cfg) {
     const down = btnSm("↓", "", () => moveQuickCommand(i, 1)); down.disabled = i === (cfg.quick_commands || []).length - 1; down.title = "Ниже";
     const remove = btnSm("×", "danger", () => removeQuickCommand(i)); remove.title = "Удалить команду";
     actions.append(up, down, remove);
-    row.appendChild(actions);
+    row.querySelector(".quick-cmd-line").appendChild(actions);
     qcTable.appendChild(row);
   });
   qcTable.addEventListener("change", e => {
     const { idx, field } = e.target.dataset;
     if (idx !== undefined) {
       const cmds = [...(cfg.quick_commands || [])];
-      const value = field === "deep_thinking" ? e.target.value === "true" : e.target.value;
+      const value = field === "deep_thinking" ? e.target.value === "true"
+        : field === "menu" ? e.target.checked : e.target.value;
       cmds[parseInt(idx)] = { ...cmds[parseInt(idx)], [field]: value };
       cfg.quick_commands = cmds;
       state.quickCommands = cmds;
@@ -961,7 +1091,7 @@ function renderSettings(cfg) {
     const cmds = [...(cfg.quick_commands || [])];
     const used = new Set(cmds.map(command => String(command.key || "")));
     const key = Array.from({length: 9}, (_, i) => String(i + 1)).find(candidate => !used.has(candidate)) || "";
-    cmds.push({ name: "Новая команда", prompt: "", key, deep_thinking: false });
+    cmds.push({ id: `cmd${Date.now()}`, name: "Новая команда", prompt: "", key, deep_thinking: false });
     cfg.quick_commands = cmds; state.quickCommands = cmds;
     api("set_setting", "quick_commands", cmds);
     renderQuickCommands(cmds);
@@ -1078,9 +1208,52 @@ function renderSettings(cfg) {
   }
   secExt.appendChild(extensionList);
   body.appendChild(secExt);
+  arrangeSettingsTabs(body);
 }
 
 // ── Хелперы для настроек ─────────────────────────────────────────────────────
+const SETTINGS_TABS = [
+  ["main", "Основное", ["Поведение", "Проводник Windows"]],
+  ["commands", "Команды", ["Быстрые команды"]],
+  ["model", "Модель", ["Модель и железо", "Параметры генерации"]],
+  ["access", "Доступ", ["Безопасность"]],
+  ["extensions", "Расширения", ["Расширения"]],
+];
+
+/** Разложить готовые секции настроек по вкладкам: на экране только одна тема. */
+function arrangeSettingsTabs(body) {
+  const sections = Array.from(body.querySelectorAll(":scope > .settings-section"));
+  const bar = document.createElement("div");
+  bar.className = "settings-tabs";
+  bar.setAttribute("role", "tablist");
+  const active = SETTINGS_TABS.some(([id]) => id === state.settingsTab) ? state.settingsTab : "main";
+  SETTINGS_TABS.forEach(([id, label, titles]) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "settings-tab";
+    btn.textContent = label;
+    btn.setAttribute("role", "tab");
+    btn.dataset.tab = id;
+    bar.appendChild(btn);
+    sections.forEach(sec => {
+      const title = sec.querySelector(".settings-section-title")?.textContent;
+      if (titles.includes(title)) sec.dataset.tab = id;
+    });
+  });
+  const show = id => {
+    state.settingsTab = id;
+    bar.querySelectorAll(".settings-tab").forEach(b => b.classList.toggle("active", b.dataset.tab === id));
+    sections.forEach(sec => sec.classList.toggle("hidden", (sec.dataset.tab || "main") !== id));
+    body.scrollTop = 0;
+  };
+  bar.addEventListener("click", e => {
+    const btn = e.target.closest(".settings-tab");
+    if (btn) show(btn.dataset.tab);
+  });
+  body.prepend(bar);
+  show(active);
+}
+
 function section(title) {
   const div = document.createElement("div");
   div.className = "settings-section";
@@ -1267,7 +1440,7 @@ function renderQuickCommands(commands) {
     btn.innerHTML = `
       <span class="quick-cmd-key">${cmd.key || i + 1}</span>
       ${escapeHtml(cmd.name)}
-      ${cmd.deep_thinking ? '<span class="quick-cmd-mode" title="Глубокое рассуждение">Глубоко</span>' : '<span class="quick-cmd-mode" title="Быстрый ответ">Быстро</span>'}
+      ${cmd.deep_thinking ? '<span class="quick-cmd-mode" title="Глубокое рассуждение — медленнее">🧠</span>' : ''}
     `;
     btn.addEventListener("click", () => triggerQuickCommand(i));
     els.quickCommands.appendChild(btn);
@@ -1316,7 +1489,8 @@ window.addEventListener("pywebviewready", () => {
   api("get_initial_state").then(s => {
     if (!s) return;
     // Модель
-    if (s.model) els.modelLabel.textContent = s.model;
+    if (s.model) els.modelLabel.title = `ContextAI · ${s.model}`;
+    if (s.startup_notice) showToast(s.startup_notice, 8000);
     state.deepThinking = !!s.deep_thinking;
     els.thinkToggleBtn.classList.toggle("active", state.deepThinking);
     state.seeWindow = !!s.see_window_default;

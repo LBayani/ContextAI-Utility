@@ -366,3 +366,72 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   .model-label { max-width: 145px; }
   .model-list-item { flex-wrap: wrap; }
 }
+
+/* ══ Компактная раскладка (v2): ответ получает почти всё окно ══════════════ */
+:root { --response-font-size: 14px; }
+#main-screen { gap: 8px; padding: 10px 14px 14px; }
+.topbar { min-height: 34px; padding: 0 0 2px; gap: 8px; justify-content: flex-start; }
+.topbar .window-brand { flex: 0 0 auto; font-size: 15px; }
+.topbar .brand-spark { margin-right: 0; }
+.topbar .context-chips { flex: 1 1 auto; min-width: 0; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+.topbar .context-chips::-webkit-scrollbar { display: none; }
+.topbar .chip { flex: 0 1 auto; max-width: 260px; padding: 3px 9px; }
+.topbar-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 5px; margin-left: auto; }
+.icon-btn.small { width: 26px; height: 26px; font-size: 12px; }
+.topbar .window-tray-btn { width: 26px; height: 26px; font-size: 17px; }
+
+.input-row { min-height: 42px; padding: 5px 6px 5px 13px; align-items: center; }
+.send-btn, .stop-btn { width: 30px; height: 30px; }
+
+.quick-commands { gap: 6px; padding: 0 1px 2px; }
+.quick-cmd { flex: 0 0 auto; padding: 4px 10px; white-space: nowrap; }
+.quick-cmd-mode { font-size: 10px; }
+
+/* В режиме ответа убираем всё лишнее: только строка запроса и ответ. */
+#main-screen.answer-mode .quick-commands { display: none; }
+
+.response-area { gap: 0; padding: 0; overflow: hidden; }
+.response-toolbar {
+  display: flex; flex: 0 0 auto; align-items: center; gap: 6px;
+  padding: 6px 8px 6px 12px; border-bottom: 1px solid var(--line);
+}
+.response-title { min-width: 0; overflow: hidden; color: var(--ink-soft); font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.response-toolbar .speed-label { margin-right: auto; }
+.response-toolbar .action-btn { padding: 3px 9px; font-size: 11px; }
+.response-toolbar .action-btn:disabled { cursor: default; opacity: .45; transform: none; }
+.response-toolbar .action-btn.icon { padding: 3px 7px; }
+.action-btn.primary { border-color: rgba(255,255,255,.5); background: linear-gradient(145deg, #f7d46a, #e8af1d); color: #49380e; font-weight: 600; }
+.response-scroll { display: flex; min-height: 0; flex: 1; flex-direction: column; gap: 10px; overflow: auto; padding: 10px 14px 14px; }
+.response-scroll::-webkit-scrollbar { width: 6px; }
+.response-scroll::-webkit-scrollbar-thumb { border-radius: 99px; background: #c9c5bf; }
+:root[data-theme="dark"] .response-scroll::-webkit-scrollbar-thumb { background: rgba(255,255,255,.18); }
+.response-text { font-size: var(--response-font-size); }
+.response-text code, .response-text pre code { font-size: calc(var(--response-font-size) - 2px); }
+
+/* ══ Настройки: вкладки вместо одной длинной ленты ═════════════════════════ */
+.settings-header { padding: 8px 16px 8px; font-size: 14px; }
+.settings-body { gap: 12px; padding: 0 14px 16px; overflow-x: hidden; }
+.settings-tabs {
+  position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 4px;
+  margin: 0 -14px; padding: 8px 14px; background: var(--canvas); border-bottom: 1px solid var(--line);
+}
+.settings-tab {
+  padding: 5px 12px; border: 1px solid transparent; border-radius: 99px; background: transparent;
+  color: var(--ink-soft); cursor: pointer; font-size: 12px;
+}
+.settings-tab:hover { color: var(--ink); }
+.settings-tab.active { border-color: rgba(255,255,255,.5); background: var(--surface); color: var(--ink); font-weight: 600; box-shadow: var(--shadow-raised-small); }
+.settings-section { min-width: 0; }
+.settings-row { min-width: 0; flex-wrap: wrap; }
+.settings-row > label:not(.toggle) { min-width: 160px; }
+.drag-hint { display: none; }
+.settings-drag-handle { min-height: 26px; padding: 0 16px; }
+.settings-drag-handle .window-tray-btn { display: none; }
+
+.quick-cmd-row { flex-direction: column; align-items: stretch; gap: 6px; padding: 9px 0; }
+.quick-cmd-line { display: flex; min-width: 0; align-items: center; gap: 6px; }
+.quick-cmd-key-input { flex: 0 0 34px; width: 34px; text-align: center; }
+.quick-cmd-name { flex: 1 1 auto; min-width: 80px; }
+.quick-cmd-flag { display: flex; flex: 0 0 auto; align-items: center; gap: 4px; color: var(--ink-soft); cursor: pointer; font-size: 11px; white-space: nowrap; }
+.quick-cmd-thinking { flex: 0 0 88px; width: 88px; }
+.quick-cmd-prompt { min-height: 0; resize: vertical; font-size: 12px; }

@@ -223,3 +223,27 @@ def test_ui_markdown_is_sanitized():
     assert "sanitizeTree(template.content)" in js
     assert "html(token)" in js
     assert "Content-Security-Policy" in (root / "index.html").read_text(encoding="utf-8")
+
+
+# ─── Контекстное меню и сигнал второму экземпляру ────────────────────────────
+
+def test_context_menu_from_sources_ignores_stale_dist_build():
+    import context_menu
+    cmd = context_menu.get_command_string("%1")
+    assert "dist" not in cmd.lower()
+    assert cmd.endswith(f'"{context_menu.APP_PY.resolve()}" "%1"')
+
+
+def test_context_menu_frozen_registers_exe_without_app_py(monkeypatch, tmp_path):
+    import context_menu
+    exe = tmp_path / "ContextAI.exe"
+    exe.write_bytes(b"")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(exe))
+    assert context_menu.get_command_string("%V") == f'"{exe.resolve()}" "%V"'
+
+
+def test_show_flag_does_not_depend_on_portable_data_dir():
+    import config
+    assert config.SHOW_FLAG_FILE.parent == config.IPC_DIR
+    assert config.DATA_DIR not in config.SHOW_FLAG_FILE.parents or config.IPC_DIR == config.DATA_DIR

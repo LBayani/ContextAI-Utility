@@ -232,6 +232,39 @@ def trim_messages(
     return result
 
 
+# ─── Время удержания модели в памяти ─────────────────────────────────────────
+
+_DURATION_UNITS = {"s": 1, "m": 60, "h": 3600}
+SHARED_GPU_KEEP_ALIVE_SECONDS = 300
+
+
+def _duration_seconds(value: Any) -> float | None:
+    """'60m' → 3600, '10s' → 10, 300 → 300; None, если формат непонятен."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value or "").strip().lower()
+    match = re.fullmatch(r"(-?\d+(?:\.\d+)?)([smh]?)", text)
+    if not match:
+        return None
+    return float(match.group(1)) * _DURATION_UNITS.get(match.group(2) or "s", 1)
+
+
+def effective_keep_alive(cfg: dict) -> str:
+    """
+    Сколько модель остаётся в видеопамяти после запроса. В режиме
+    «не мешать другим ИИ-задачам» (share_gpu, по умолчанию) не дольше 5 минут:
+    между вызовами память свободна, а прогрев при показе окна прячет загрузку.
+    """
+    profile = cfg.get("profile") or {}
+    keep_alive = profile.get("keep_alive", cfg.get("keep_alive", "10m"))
+    if not cfg.get("share_gpu", True):
+        return str(keep_alive)
+    seconds = _duration_seconds(keep_alive)
+    if seconds is None or seconds < 0 or seconds > SHARED_GPU_KEEP_ALIVE_SECONDS:
+        return f"{SHARED_GPU_KEEP_ALIVE_SECONDS // 60}m"
+    return str(keep_alive)
+
+
 # ─── Чат-цикл ─────────────────────────────────────────────────────────────────
 
 class Agent:
@@ -309,7 +342,7 @@ class Agent:
                 schema for schema in tool_schemas
                 if schema.get("function", {}).get("name") not in modification_tools
             ]
-        if capabilities_known and not capabilities.get("tools", False):
+        if (capabilities_known and not capabilities.get("tools", False)) or self.cfg.get("disable_tools"):
             tool_schemas = []
         available_tool_names = {
             schema.get("function", {}).get("name") for schema in tool_schemas
@@ -374,7 +407,7 @@ class Agent:
                     "messages": current_messages,
                     "stream": True,
                     "options": options,
-                    "keep_alive": profile.get("keep_alive", self.cfg.get("keep_alive", "10m")),
+                    "keep_alive": effective_keep_alive(self.cfg),
                 }
                 if tool_schemas:
                     payload["tools"] = tool_schemas
@@ -556,8 +589,7 @@ class Agent:
         """Прогрев модели: пустой запрос с keep_alive чтобы модель оказалась в VRAM."""
         model = model or self.cfg.get("model", "qwen3-vl:2b")
         url = self._get_ollama_url()
-        profile = self.cfg.get("profile", {})
-        keep_alive = profile.get("keep_alive", self.cfg.get("keep_alive", "10m"))
+        keep_alive = effective_keep_alive(self.cfg)
         try:
             httpx.post(
                 f"{url}/api/generate",
