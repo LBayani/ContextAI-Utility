@@ -78,6 +78,45 @@ def get_command_string(
     return f'"{resolved_py}" "{resolved_app}" {run_part}"{param}"'
 
 
+def _fast_icon_path(winreg_mod: Any = None) -> str:
+    """
+    Иконка для меню с системного диска. Проводник читает её при каждом
+    открытии меню; если проект лежит на HDD, это будит диск и меню
+    появляется с задержкой в секунды.
+    """
+    if not ICON_PATH.exists():
+        return ""
+    if winreg_mod is not None:
+        return str(ICON_PATH)  # тесты на моках: файлов не трогаем
+    import os
+    import shutil
+    base = os.environ.get("LOCALAPPDATA")
+    if not base:
+        return str(ICON_PATH)
+    target = Path(base) / "ContextAI" / "icon.ico"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.exists() or target.stat().st_size != ICON_PATH.stat().st_size:
+            shutil.copy2(ICON_PATH, target)
+        return str(target)
+    except OSError:
+        return str(ICON_PATH)
+
+
+def notify_shell_changed(winreg_mod: Any = None) -> None:
+    """
+    Сообщить Проводнику, что регистрация команд изменилась (SHCNE_ASSOCCHANGED).
+    Без этого Explorer может до перезапуска показывать закэшированный старый пункт.
+    """
+    if winreg_mod is not None or sys.platform != "win32":
+        return  # тесты на моках реестра и не-Windows
+    try:
+        import ctypes
+        ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+    except Exception:
+        pass
+
+
 def _get_winreg(winreg_mod: Any = None) -> Any:
     if winreg_mod is not None:
         return winreg_mod
@@ -141,7 +180,7 @@ def install(
     Возвращает (ok, список успешных описаний).
     """
     reg = _get_winreg(winreg_mod)
-    icon_str = str(ICON_PATH) if ICON_PATH.exists() else ""
+    icon_str = _fast_icon_path(winreg_mod)
     actions = menu_actions(quick_commands)
     installed_targets: list[str] = []
     errors: list[str] = []
@@ -170,6 +209,7 @@ def install(
         except Exception as exc:
             errors.append(f"{desc}: {exc}")
 
+    notify_shell_changed(winreg_mod)
     success = (len(installed_targets) == len(TARGETS)) and (len(errors) == 0)
     if success:
         print("[УСПЕХ] Подменю «ContextAI» добавлено в контекстное меню (ПКМ)!")
@@ -213,6 +253,7 @@ def uninstall(winreg_mod: Any = None, quick_commands: list[dict] | None = None) 
         except Exception as exc:
             errors.append(f"{desc}: {exc}")
 
+    notify_shell_changed(winreg_mod)
     success = (len(errors) == 0)
     if success:
         print("[УСПЕХ] Пункт «ContextAI» удалён из контекстного меню Проводника.")

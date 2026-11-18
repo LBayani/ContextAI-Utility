@@ -211,3 +211,80 @@ def test_set_hotkey_refused_when_hotkeys_disabled():
     from app import JSBridge
     bridge = JSBridge(SimpleNamespace(_serializable=True, cfg={"hotkeys_enabled": False}))
     assert bridge.set_hotkey(["ctrl", "alt"], "space")["ok"] is False
+
+
+# ─── Что модель видит в выбранной папке ──────────────────────────────────────
+
+def _make_docx(path, text):
+    import zipfile
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("word/document.xml",
+                   f"<w:document><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>")
+
+
+def test_extract_text_from_documents(tmp_path):
+    import context
+    _make_docx(tmp_path / "смета.docx", "Смета: 120 000 руб.")
+    (tmp_path / "фото.jpg").write_bytes(b"\xff\xd8\xff" + b"\x00" * 100)
+    (tmp_path / "notes.weird").write_text("обычный текст", encoding="utf-8")
+    assert "120 000" in context.extract_text(tmp_path / "смета.docx", 500)
+    assert context.extract_text(tmp_path / "фото.jpg", 500) is None
+    assert context.extract_text(tmp_path / "notes.weird", 500) == "обычный текст"
+
+
+def test_extract_text_from_pdf_when_pymupdf_available(tmp_path):
+    import importlib.util
+    import pytest
+    if not (importlib.util.find_spec("pymupdf") or importlib.util.find_spec("fitz")):
+        pytest.skip("PyMuPDF не установлен")
+    import context
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        import fitz
+    doc = fitz.open()
+    doc.new_page().insert_text((72, 72), "Invoice total 3200 EUR")
+    doc.save(str(tmp_path / "a.pdf"))
+    assert "3200 EUR" in context.extract_text(tmp_path / "a.pdf", 500)
+
+
+def test_folder_context_includes_subfolders_and_contents(tmp_path):
+    import context
+    (tmp_path / "протокол.txt").write_text("Бюджет 2027: маркетинг +15%", encoding="utf-8")
+    (tmp_path / "Документы").mkdir()
+    (tmp_path / "Документы" / "договор.txt").write_text("Аренда 80 000 руб.", encoding="utf-8")
+    block = context.context_to_prompt_block(context.ContextInfo(type="files", items=[str(tmp_path)]))
+    assert "Документы/ (1 эл.): договор.txt" in block
+    assert "Бюджет 2027" in block and "Аренда 80 000" in block
+
+
+def test_folder_context_respects_budget(tmp_path):
+    import context
+    for i in range(30):
+        (tmp_path / f"f{i:02}.txt").write_text("x" * 5000, encoding="utf-8")
+    block = context.context_to_prompt_block(
+        context.ContextInfo(type="files", items=[str(tmp_path)]), budget_chars=3000)
+    excerpt_chars = sum(len(line) for line in block.splitlines() if set(line) == {"x"})
+    assert 0 < excerpt_chars <= 3000
+
+
+def test_context_budget_follows_model_context():
+    from app import context_budget_chars
+    assert context_budget_chars({"num_ctx": 8192}) == 8192
+    assert context_budget_chars({"profile": {"num_ctx": 32768}}) == 24_000
+    assert context_budget_chars({"num_ctx": 2048}) == 3_000
+
+
+def test_unanswered_launch_request_is_detected(tmp_path, monkeypatch):
+    import app
+    import config
+    monkeypatch.setattr(config, "IPC_DIR", tmp_path)
+    request = app.post_launch_request({"paths": [], "run": None})
+    assert app.wait_for_launch_ack(request, timeout=0.2) is False  # никто не забрал
+    app.drain_launch_requests()
+    assert app.wait_for_launch_ack(request, timeout=0.2) is True
+
+
+def test_run_bat_prefers_sources_over_stale_build():
+    script = (Path(__file__).parent.parent / "run.bat").read_text(encoding="utf-8")
+    assert 'if /I "!CONTEXTAI_USE_BUILD!"=="1" (' in script

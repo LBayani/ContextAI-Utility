@@ -80,6 +80,22 @@ _CLI_ONLY_FLAGS = {"--doctor", "--selftest", "--setup-only", "--hardware", "--no
 _mutex_handle = None
 
 
+def normalize_launch_path(arg: str) -> str:
+    r"""
+    Починить путь из командной строки Проводника. Для корня диска он
+    подставляет "%V" → "I:\", а по правилам разбора argv в Windows пара \"
+    означает кавычку: приходит 'I:"'. Возвращаем корень диска 'I:\'.
+    """
+    path = arg.strip()
+    if path.endswith('"'):
+        path = path.rstrip('"')
+        if len(path) == 2 and path[1] == ":":
+            path += "\\"
+    if len(path) == 2 and path[1] == ":" and path[0].isalpha():
+        path += "\\"  # "I:" — это текущая папка диска, а не корень
+    return path
+
+
 def parse_launch_args(argv: list[str]) -> dict:
     """Пути и действие из командной строки: [--run ID] [--tray] [--debug] [пути…]."""
     paths: list[str] = []
@@ -95,19 +111,20 @@ def parse_launch_args(argv: list[str]) -> dict:
         if arg == "--tray":
             tray = True
         elif not arg.startswith("--"):
-            paths.append(arg)
+            paths.append(normalize_launch_path(arg))
         i += 1
     return {"paths": paths, "run": run, "tray": tray}
 
 
-def post_launch_request(payload: dict) -> None:
+def post_launch_request(payload: dict) -> Path:
     """Положить запрос в очередь первого экземпляра и разбудить его событием."""
     inbox = cfg_module.IPC_DIR / "inbox"
     inbox.mkdir(parents=True, exist_ok=True)
     name = f"{time.time_ns()}-{os.getpid()}"
     tmp = inbox / f"{name}.tmp"
     tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, inbox / f"{name}.json")
+    request_file = inbox / f"{name}.json"
+    os.replace(tmp, request_file)
     try:
         kernel32 = ctypes.windll.kernel32
         user32 = ctypes.windll.user32
@@ -121,6 +138,39 @@ def post_launch_request(payload: dict) -> None:
             kernel32.CloseHandle(event)
     except Exception:
         pass  # первый экземпляр всё равно проверяет очередь раз в секунду
+    return request_file
+
+
+LAUNCH_ACK_TIMEOUT = 2.5  # первый экземпляр опрашивает очередь не реже раза в секунду
+
+
+def wait_for_launch_ack(request_file: Path, timeout: float = LAUNCH_ACK_TIMEOUT) -> bool:
+    """True, если первый экземпляр забрал запрос из очереди."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not request_file.exists():
+            return True
+        time.sleep(0.05)
+    return not request_file.exists()
+
+
+def report_unanswered_launch(request_file: Path) -> None:
+    """Запрос никто не забрал: убрать его и объяснить, почему окно не открылось."""
+    try:
+        request_file.unlink(missing_ok=True)
+    except OSError:
+        pass
+    message = (
+        "ContextAI уже запущен, но не отвечает на запрос из меню.\n\n"
+        "Обычно это старая версия программы (dist\\ContextAI\\ContextAI.exe) или копия, "
+        "запущенная от имени администратора. Закройте ContextAI через значок в трее "
+        "(правый клик → выход) и повторите действие."
+    )
+    logger.warning("Запрос второго экземпляра не забран первым: %s", request_file.name)
+    try:
+        ctypes.windll.user32.MessageBoxW(None, message, "ContextAI", 0x30 | 0x40000)  # MB_ICONWARNING | MB_TOPMOST
+    except Exception:
+        pass
 
 
 def _claim_single_instance() -> bool:
@@ -151,8 +201,11 @@ if __name__ == "__main__" and os.name == "nt" and not (_CLI_ONLY_FLAGS & set(sys
         if not _claim_single_instance():
             _launch = parse_launch_args(sys.argv[1:])
             if not _launch["tray"]:  # автозапуск при работающем экземпляре — просто выходим
-                post_launch_request({"paths": _launch["paths"], "run": _launch["run"]})
-            logger.info("Уже запущен — запрос передан первому экземпляру")
+                _request = post_launch_request({"paths": _launch["paths"], "run": _launch["run"]})
+                if wait_for_launch_ack(_request):
+                    logger.info("Уже запущен — запрос передан первому экземпляру")
+                else:
+                    report_unanswered_launch(_request)
             sys.exit(0)
     except SystemExit:
         raise
@@ -231,6 +284,18 @@ IDLE_WINDOW_WIDTH = 680
 IDLE_WINDOW_HEIGHT = 230  # строка запроса + быстрые команды; под ответ окно растёт само
 WINDOW_BACKGROUND_COLOR = "#FFFFFF"  # pywebview принимает только формат #RRGGBB
 LAUNCH_BURST_SECONDS = 0.15  # Проводник запускает по процессу на файл — собираем их вместе
+
+
+def context_budget_chars(cfg: dict) -> int:
+    """
+    Сколько символов содержимого файлов класть в запрос: около трети окна
+    контекста модели (≈3 символа на токен), но не больше 24 000.
+    """
+    try:
+        num_ctx = int((cfg.get("profile") or {}).get("num_ctx") or cfg.get("num_ctx") or 8192)
+    except (TypeError, ValueError):
+        num_ctx = 8192
+    return max(3_000, min(24_000, num_ctx))
 
 
 def autostart_command() -> str:
@@ -1181,7 +1246,7 @@ class ContextAIApp:
         context_payloads: list[dict[str, Any]] = []
         for chip_id, chip in chips:
             info = context_module.ContextInfo(**chip) if isinstance(chip, dict) else chip
-            ctx_text += context_module.context_to_prompt_block(info)
+            ctx_text += context_module.context_to_prompt_block(info, context_budget_chars(self.cfg))
             context_payloads.append({
                 "id": chip_id, "type": info.type, "summary": info.summary, "items": info.items,
                 "truncated": info.truncated, "screenshot_b64": info.screenshot_b64,
@@ -1644,6 +1709,7 @@ class ContextAIApp:
         selected_folders: list[str] = []
         image_extensions = {".avif", ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
         max_side = self.cfg.get("image_max_side", 1280)
+        context_budget = context_budget_chars(self.cfg)
 
         for chip in chips:
             if isinstance(chip, context_module.ContextInfo):
@@ -1679,7 +1745,7 @@ class ContextAIApp:
                         image_errors.append(f"{Path(path).name}: {exc}")
                 if regular_files:
                     info = context_module.ContextInfo(type="files", summary=chip.get("summary", ""), items=regular_files)
-                    block = context_module.context_to_prompt_block(info)
+                    block = context_module.context_to_prompt_block(info, context_budget)
                     if block:
                         ctx_blocks.append(block)
                 continue
@@ -1689,7 +1755,7 @@ class ContextAIApp:
                 summary=chip.get("summary", ""),
                 items=items,
             )
-            block = context_module.context_to_prompt_block(info)
+            block = context_module.context_to_prompt_block(info, context_budget)
             if block:
                 ctx_blocks.append(block)
 
@@ -1725,8 +1791,9 @@ class ContextAIApp:
             folder_list = "\n".join(selected_folders)
             sys_prompt += (
                 f"\n\nПользователь явно выбрал для работы следующие папки:\n{folder_list}\n"
-                "Чтение, перечисление и анализ содержимого этих папок и их файлов полностью разрешены "
-                "(используй данные из блока контекста или инструменты чтения: list_dir, file_info, search_files, read_text_file). "
+                "Чтение, перечисление и анализ содержимого этих папок и их файлов полностью разрешены. "
+                "Дерево папки и начало содержимого файлов уже приложены в блоке контекста — отвечай по ним. "
+                "Если нужного файла или подробностей там нет, вызови read_text_file или list_dir. "
                 "Отвечай на вопросы о файлах и содержимом папки прямо и информативно. "
             )
             if self.cfg.get("tools_modify_enabled", False):
@@ -2041,6 +2108,7 @@ def main() -> int:
         logger.info("Уже запущен — сигнализируем первому экземпляру")
         return 0
 
+    args.paths = [normalize_launch_path(p) for p in args.paths]
     app = ContextAIApp(cfg, debug=args.debug, initial_paths=args.paths)
     app.pending_run = args.run
     if cfg.get("autostart"):

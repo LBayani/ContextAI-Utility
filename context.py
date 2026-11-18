@@ -469,10 +469,13 @@ def _capture_text(hwnd: int, title: str, proc_name: str, ctx: ContextInfo) -> Co
     return ctx
 
 
-def context_to_prompt_block(ctx: ContextInfo) -> str:
+def context_to_prompt_block(ctx: ContextInfo, budget_chars: int | None = None) -> str:
     """
     Оборачиваем контекст в <untrusted_context>...</untrusted_context>.
+    Для файлов и папок кладём дерево (с подпапками) и начало содержимого
+    файлов: маленькие модели почти не вызывают инструменты чтения сами.
     """
+    budget = DEFAULT_CONTEXT_BUDGET if budget_chars is None else budget_chars
     if ctx.type == "none" or not ctx.items:
         return ""
 
@@ -492,13 +495,20 @@ def context_to_prompt_block(ctx: ContextInfo) -> str:
                 if p.is_dir():
                     lines.append(f"  [Папка] {item_str}")
                     try:
-                        entries = sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.casefold()))
+                        entries = sorted((e for e in p.iterdir() if not is_system_entry(e)),
+                                         key=lambda x: (not x.is_dir(), x.name.casefold()))
                         total_entries = len(entries)
                         preview_limit = 40
                         preview = entries[:preview_limit]
                         lines.append(f"  Содержимое ({total_entries} эл.):")
                         for e in preview:
                             kind = "[папка]" if e.is_dir() else "[файл]"
+                            if e.is_dir() and not e.name.startswith("."):
+                                sub_entries = _visible_children(e)
+                                names = ", ".join(c.name + ("/" if c.is_dir() else "") for c in sub_entries[:15])
+                                more = f" … и ещё {len(sub_entries) - 15}" if len(sub_entries) > 15 else ""
+                                lines.append(f"    - {kind} {e.name}/ ({len(sub_entries)} эл.): {names or 'пусто'}{more}")
+                                continue
                             size_str = ""
                             if e.is_file():
                                 try:
@@ -524,6 +534,15 @@ def context_to_prompt_block(ctx: ContextInfo) -> str:
             lines.append(f"  {item}")
         if ctx.truncated:
             lines.append("  [список обрезан]")
+        if budget > 0:
+            selected = [Path(str(i)) for i in ctx.items]
+            folders = [p for p in selected if p.is_dir()]
+            files = [p for p in selected if p.is_file()] + folder_files_breadth_first(folders)
+            excerpts = build_file_excerpts(files, budget)
+            if excerpts:
+                lines.append("")
+                lines.append("Начало содержимого файлов (картинки и архивы не включены):")
+                lines.extend(excerpts)
     elif ctx.type == "text":
         lines.append("Выделенный текст:")
         for item in ctx.items:
@@ -563,23 +582,175 @@ def _human_size(size: int) -> str:
     return f"{size / (1024 * 1024):.1f} MB"
 
 
-def _read_excerpt(path: Path, limit: int) -> str | None:
-    """Начало текстового файла или None, если файл не похож на текст."""
+# Форматы, которые точно не текст: не пытаемся читать их как текст.
+_BINARY_SUFFIXES = {
+    ".exe", ".dll", ".msi", ".zip", ".7z", ".rar", ".gz", ".tar", ".iso", ".bin", ".dat",
+    ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".ico", ".heic", ".psd",
+    ".mp3", ".wav", ".flac", ".ogg", ".m4a", ".mp4", ".mkv", ".avi", ".mov", ".webm",
+    ".doc", ".xls", ".ppt", ".pyc", ".db", ".sqlite", ".ttf", ".otf", ".woff", ".woff2",
+}
+# Офисные форматы — это zip с XML: текст достаём стандартной библиотекой.
+_ZIP_XML_PARTS = {
+    ".docx": ("word/document.xml",),
+    ".odt": ("content.xml",), ".ods": ("content.xml",), ".odp": ("content.xml",),
+    ".xlsx": ("xl/sharedStrings.xml",),
+    ".pptx": ("ppt/slides/",),
+}
+_MAX_SOURCE_BYTES = 50 * 1024 * 1024
+
+
+def _squash(text: str) -> str:
+    return " ".join(text.split())  # схлопываем пробелы — экономим контекст модели
+
+
+def _zip_xml_text(path: Path, parts: tuple[str, ...], limit: int) -> str | None:
+    import html
+    import re
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = [n for n in archive.namelist() if any(
+                n == part or (part.endswith("/") and n.startswith(part) and n.endswith(".xml"))
+                for part in parts)]
+            chunks: list[str] = []
+            total = 0
+            for name in sorted(names):
+                with archive.open(name) as member:
+                    xml = member.read(limit * 20).decode("utf-8", errors="replace")
+                # Конец абзаца/ячейки — пробел, иначе слова слипаются.
+                xml = re.sub(r"</(w:p|a:p|text:p|si|c)>", " ", xml)
+                text = _squash(html.unescape(re.sub(r"<[^>]+>", "", xml)))
+                if text:
+                    chunks.append(text)
+                    total += len(text)
+                if total >= limit:
+                    break
+    except Exception:
+        return None
+    text = " ".join(chunks)
+    return text[:limit] or None
+
+
+def _pdf_text(path: Path, limit: int) -> str | None:
+    try:
+        import pymupdf as fitz  # PyMuPDF, если установлен (необязательная зависимость)
+    except Exception:
+        try:
+            import fitz  # старое имя модуля PyMuPDF
+        except Exception:
+            return None
+    try:
+        chunks: list[str] = []
+        total = 0
+        with fitz.open(str(path)) as document:
+            for page in document:
+                text = _squash(page.get_text())
+                chunks.append(text)
+                total += len(text)
+                if total >= limit:
+                    break
+    except Exception:
+        return None
+    return " ".join(chunks)[:limit] or None
+
+
+def extract_text(path: Path, limit: int) -> str | None:
+    """
+    Начало текста файла для модели: текстовые файлы, Word/Excel/PowerPoint/
+    OpenDocument и PDF. None — если текста нет (картинки, архивы, бинарные).
+    """
+    suffix = path.suffix.lower()
+    try:
+        if path.stat().st_size > _MAX_SOURCE_BYTES and suffix not in _TEXT_SUFFIXES:
+            return None
+    except OSError:
+        return None
+    if suffix in _ZIP_XML_PARTS:
+        return _zip_xml_text(path, _ZIP_XML_PARTS[suffix], limit)
+    if suffix == ".pdf":
+        return _pdf_text(path, limit)
+    if suffix in _BINARY_SUFFIXES:
+        return None
     try:
         with path.open("rb") as f:
             raw = f.read(limit * 4)
     except OSError:
         return None
-    if path.suffix.lower() not in _TEXT_SUFFIXES and b"\x00" in raw[:2048]:
-        return None
-    if path.suffix.lower() not in _TEXT_SUFFIXES:
-        # Неизвестное расширение: считаем текстом, только если почти нет управляющих байтов.
+    if suffix not in _TEXT_SUFFIXES:
+        # Неизвестное расширение: текстом считаем, только если почти нет управляющих байтов.
         sample = raw[:2048]
+        if b"\x00" in sample:
+            return None
         if sample and sum(b < 9 or 13 < b < 32 for b in sample) / len(sample) > 0.05:
             return None
-    text = raw.decode("utf-8", errors="replace")
-    text = " ".join(text.split())  # схлопываем пробелы — экономим контекст модели
-    return text[:limit]
+    return _squash(raw.decode("utf-8", errors="replace"))[:limit] or None
+
+
+def _read_excerpt(path: Path, limit: int) -> str | None:
+    return extract_text(path, limit)
+
+
+# ─── Содержимое выбранных папок для обычных вопросов ─────────────────────────
+
+FOLDER_TREE_DEPTH = 2          # папка и один уровень подпапок
+FOLDER_TREE_MAX_ENTRIES = 150
+FOLDER_EXCERPT_MAX_FILES = 40
+FOLDER_EXCERPT_MAX_CHARS = 1_200
+DEFAULT_CONTEXT_BUDGET = 12_000
+
+
+_SYSTEM_NAMES = {"system volume information", "$recycle.bin", "$windows.~bt", "$windows.~ws",
+                 "pagefile.sys", "hiberfil.sys", "swapfile.sys", "desktop.ini", "thumbs.db"}
+
+
+def is_system_entry(path: Path) -> bool:
+    """Служебные объекты Windows (корзина, тома, файлы подкачки) — не показываем модели."""
+    name = path.name.casefold()
+    return name in _SYSTEM_NAMES or (name.startswith("$") and len(path.parts) <= 2)
+
+
+def _visible_children(folder: Path) -> list[Path]:
+    try:
+        return sorted(
+            (c for c in folder.iterdir() if not c.name.startswith(".") and not is_system_entry(c)),
+            key=lambda c: (not c.is_dir(), c.name.casefold()),
+        )
+    except OSError:
+        return []
+
+
+def folder_files_breadth_first(folders: list[Path], depth: int = FOLDER_TREE_DEPTH) -> list[Path]:
+    """Файлы выбранных папок: сначала верхний уровень, затем подпапки."""
+    files: list[Path] = []
+    level = list(folders)
+    for _ in range(depth):
+        next_level: list[Path] = []
+        for folder in level:
+            for child in _visible_children(folder):
+                if child.is_dir():
+                    next_level.append(child)
+                elif child.is_file():
+                    files.append(child)
+        level = next_level
+    return files
+
+
+def build_file_excerpts(paths: list[Path], budget_chars: int) -> list[str]:
+    """Строки «### имя — начало содержимого» в пределах общего бюджета символов."""
+    lines: list[str] = []
+    remaining = budget_chars
+    readable = 0
+    for file in paths:
+        if readable >= FOLDER_EXCERPT_MAX_FILES or remaining < 200:
+            break
+        excerpt = extract_text(file, min(FOLDER_EXCERPT_MAX_CHARS, remaining))
+        if not excerpt:
+            continue
+        readable += 1
+        remaining -= len(excerpt)
+        lines.append(f"### {file.name}  ({file.parent.name})")
+        lines.append(excerpt)
+    return lines
 
 
 def collect_annotation_files(paths: list[str], max_files: int = ANNOTATION_MAX_FILES) -> tuple[list[Path], int]:

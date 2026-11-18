@@ -23,9 +23,9 @@ for %%A in (%*) do (
     if /I "%%~A"=="-h" set "CLI_MODE=1"
 )
 
-REM По умолчанию используем готовую сборку, но для разработки можно явно
-REM запускать изменяемые исходники: set CONTEXTAI_USE_SOURCE=1 перед запуском.
-if exist "%SCRIPT_DIR%dist\ContextAI\ContextAI.exe" if "!CLI_MODE!"=="0" if /I not "!CONTEXTAI_USE_SOURCE!"=="1" (
+REM По умолчанию запускаем исходники: сборка в dist\ может устареть и тогда
+REM разойдётся с меню Проводника. Готовую сборку — явно: set CONTEXTAI_USE_BUILD=1.
+if exist "%SCRIPT_DIR%dist\ContextAI\ContextAI.exe" if "!CLI_MODE!"=="0" if /I "!CONTEXTAI_USE_BUILD!"=="1" (
     start "" "%SCRIPT_DIR%dist\ContextAI\ContextAI.exe" %*
     exit /b 0
 )

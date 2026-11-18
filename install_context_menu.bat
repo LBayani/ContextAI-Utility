@@ -81,7 +81,7 @@ echo.
 if errorlevel 1 goto :on_error
 
 echo.
-echo [OK] Пункт «Спросить ContextAI» успешно добавлен:
+echo [OK] Подменю «ContextAI» добавлено (Аннотация к файлам, Кратко опиши, Открыть в ContextAI…):
 echo   - для любых файлов (*)
 echo   - для любых папок (Directory)
 echo   - для фона окна Проводника (Directory\Background)

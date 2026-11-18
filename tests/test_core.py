@@ -1128,7 +1128,7 @@ class TestLauncherScripts:
         script = (project_dir / "run.bat").read_text(encoding="utf-8")
         assert 'if /I "%%~A"=="--doctor" (' in script
         assert 'if "%%A"=="--doctor" set "CLI_MODE=1" & set "DOCTOR_MODE=1"' not in script
-        assert 'if /I not "!CONTEXTAI_USE_SOURCE!"=="1" (' in script
+        assert 'if /I "!CONTEXTAI_USE_BUILD!"=="1" (' in script  # исходники по умолчанию
         assert script.index('if /I "%%~A"=="--doctor" (') < script.index('if exist "%SCRIPT_DIR%dist\\ContextAI\\ContextAI.exe"')
 
     def test_context_menu_installer_checks_every_python_candidate(self):
