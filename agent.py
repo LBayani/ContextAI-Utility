@@ -271,6 +271,9 @@ class Agent:
     def __init__(self, app_cfg: dict):
         self.cfg = app_cfg
         self._stop_event = threading.Event()
+        # True только пока выполняется действие, распознанное из текста
+        # пользователя (не вызов инструмента, придуманный моделью).
+        self.user_action_in_progress = False
 
     def stop(self):
         self._stop_event.set()
@@ -369,11 +372,15 @@ class Agent:
         if requested_action and requested_action.get("name") == "sort_files_by_type":
             if self._stop():
                 return
-            result = on_tool_call("sort_files_by_type", {
-                "path": requested_action.get("path", ""),
-                "per_file": bool(requested_action.get("per_file", False)),
-                "create_summary": bool(requested_action.get("create_summary", False)),
-            })
+            self.user_action_in_progress = True
+            try:
+                result = on_tool_call("sort_files_by_type", {
+                    "path": requested_action.get("path", ""),
+                    "per_file": bool(requested_action.get("per_file", False)),
+                    "create_summary": bool(requested_action.get("create_summary", False)),
+                })
+            finally:
+                self.user_action_in_progress = False
             if result.get("ok"):
                 response_text = str(result.get("data", "Сортировка выполнена."))
             else:

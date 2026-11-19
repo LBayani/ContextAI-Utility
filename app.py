@@ -286,6 +286,58 @@ WINDOW_BACKGROUND_COLOR = "#FFFFFF"  # pywebview принимает только
 LAUNCH_BURST_SECONDS = 0.15  # Проводник запускает по процессу на файл — собираем их вместе
 
 
+# Глаголы «разложить по папкам» в разных формах: маленькая модель сама
+# инструмент почти не вызывает, поэтому явный запрос выполняем без неё.
+_SORT_VERBS = (
+    "сортир", "рассорт", "разлож", "раскид", "раскла", "распредел", "разнес", "разнёс",
+    "разбер", "разобра", "упорядоч", "рассов", "разгрупп", "сгрупп", "организ",
+    "sort", "organize", "organise",
+)
+_SORT_TARGET_HINTS = ("по папк", "по своим", "по отдельн", "в папк", "в отдельн", "каждый файл", "по тип", "по расширен", "по категор")
+_PER_FILE_HINTS = (
+    "кажд", "отдельн", "по своим папк", "свою папк", "своей папк", "своим папк",
+    "именем файла", "имени файла", "имя файла", "названием файла", "названию файла", "per file",
+)
+_SUMMARY_HINTS = ("самер", "саммари", "summary", "сводк", "описан")
+
+
+def detect_sort_request(text: str) -> Optional[dict]:
+    """
+    Явная просьба разложить файлы по папкам → параметры sort_files_by_type.
+    None, если это не просьба о сортировке.
+    """
+    request = text.casefold().replace("ё", "е")
+    has_verb = any(verb.replace("ё", "е") in request for verb in _SORT_VERBS)
+    if not has_verb:
+        return None
+    # «организуй встречу» — не сортировка: для общих глаголов нужна подсказка «по папкам».
+    weak_verbs = ("организ", "organize", "organise", "сгрупп")
+    strong = any(v in request for v in _SORT_VERBS if v not in weak_verbs)
+    if not strong and not any(h in request for h in _SORT_TARGET_HINTS):
+        return None
+    return {
+        "per_file": any(h in request for h in _PER_FILE_HINTS),
+        "create_summary": any(h in request for h in _SUMMARY_HINTS),
+    }
+
+
+def find_folder_in_text(text: str) -> Optional[str]:
+    """Путь к существующей папке, написанный прямо в запросе (C:\…), без хвоста фразы."""
+    import re
+    for match in re.finditer(r'[A-Za-z]:\\[^\n"<>|?*]*', text):
+        candidate = match.group(0).rstrip(" .,;:!»")
+        words = candidate.split(" ")
+        # Путь может содержать пробелы: укорачиваем по словам, пока не найдём папку.
+        for end in range(len(words), 0, -1):
+            path = " ".join(words[:end]).rstrip(" .,;:!»")
+            try:
+                if path and Path(path).is_dir():
+                    return str(Path(path).resolve())
+            except OSError:
+                continue
+    return None
+
+
 def context_budget_chars(cfg: dict) -> int:
     """
     Сколько символов содержимого файлов класть в запрос: около трети окна
@@ -1576,6 +1628,10 @@ class ContextAIApp:
                 if isinstance(item, str) and item not in active_context_paths:
                     active_context_paths.append(item)
 
+        requested = messages[-1].get("contextai_action") if messages else None
+        if isinstance(requested, dict) and requested.get("path") and requested["path"] not in active_context_paths:
+            active_context_paths.append(requested["path"])  # папка, названная пользователем
+
         agent_cfg = dict(self.cfg)
         agent_cfg["active_context_paths"] = active_context_paths
         if deep_thinking is not None:
@@ -1621,7 +1677,19 @@ class ContextAIApp:
 
             fn_info = tools_module._REGISTRY.get(name)
             needs_confirm = bool(fn_info and (fn_info[1] or fn_info[2]))
-            result = tools_module.execute_tool(name, args, agent_cfg, confirm_cb if needs_confirm else None)
+            tool_cfg, tool_confirm = agent_cfg, confirm_cb
+            # Явная просьба пользователя (распознана из его текста, а не придумана
+            # моделью) выполняется и при выключенном изменении файлов — но только
+            # после подтверждения со списком всех перемещений.
+            if (name == "sort_files_by_type" and getattr(agent, "user_action_in_progress", False)
+                    and not agent_cfg.get("tools_modify_enabled", False)):
+                tool_cfg = dict(agent_cfg, tools_modify_enabled=True)
+
+                def tool_confirm(msg: str) -> bool:
+                    return confirm_cb(
+                        "Изменение файлов выключено в настройках — разрешить только эту операцию?\n\n" + msg
+                    )
+            result = tools_module.execute_tool(name, args, tool_cfg, tool_confirm if needs_confirm else None)
             if name == "install_extension_from_library" and result.get("ok"):
                 self._js("window.refreshSettings && window.refreshSettings()")
             return result
@@ -1817,18 +1885,17 @@ class ContextAIApp:
         }
         # Explicit folder-sorting requests should not depend on small local
         # models deciding to emit a native Ollama tool call.
-        normalized_request = text.casefold()
-        if selected_folders and any(word in normalized_request for word in ("сортир", "рассорт", "разлож")):
-            per_file = any(word in normalized_request for word in ("кажд", "отдельн"))
-            create_summary = any(word in normalized_request for word in (
-                "самер", "саммари", "summary", "сводк", "описан",
-            ))
-            user_message["contextai_action"] = {
-                "name": "sort_files_by_type",
-                "path": selected_folders[0],
-                "per_file": per_file,
-                "create_summary": create_summary,
-            }
+        sort_request = detect_sort_request(text)
+        if sort_request:
+            # Папка из запроса («…разложи H:\\Work\\Папка…») важнее чипа контекста.
+            target_folder = find_folder_in_text(text) or (selected_folders[0] if selected_folders else None)
+            if target_folder:
+                user_message["contextai_action"] = {
+                    "name": "sort_files_by_type",
+                    "path": target_folder,
+                    "per_file": sort_request["per_file"],
+                    "create_summary": sort_request["create_summary"],
+                }
         if image_payloads:
             user_message["images"] = image_payloads
         return [
