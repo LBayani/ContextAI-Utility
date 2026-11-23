@@ -504,6 +504,94 @@ def delete_to_recycle_bin(paths: list, cfg_ref: dict | None = None) -> ToolResul
                       needs_confirm=True, confirm_message=confirm_msg)
 
 
+MAX_WRITE_CHARS = 1_000_000
+_BAD_NAME_CHARS = set('<>:"|?*') | {chr(c) for c in range(32)}
+
+
+def _check_new_path(path: str, cfg_ref: dict | None) -> Path:
+    """Путь для создания: внутри разрешённых папок, имя без запрещённых символов, ещё не существует."""
+    target = check_path(path, get_effective_whitelist(cfg_ref))
+    # Модели вставляют пробелы по краям имени (" заметки.txt"), а Windows ещё и
+    # молча отбрасывает точки/пробелы в конце — нормализуем имя заранее.
+    clean_name = target.name.strip().rstrip(" .")
+    if clean_name and clean_name != target.name:
+        target = check_path(str(target.with_name(clean_name)), get_effective_whitelist(cfg_ref))
+    if any(ch in _BAD_NAME_CHARS for ch in target.name) or target.name.strip(" .") == "":
+        raise PathDeniedError(f"Недопустимое имя: {target.name!r}")
+    if target.exists():
+        raise PathDeniedError(f"Уже существует, не перезаписываю: {target}")
+    # Родитель должен быть в белом списке (создавать можно и вложенные папки).
+    check_path(str(target.parent), get_effective_whitelist(cfg_ref))
+    return target
+
+
+@register("create_folder", needs_confirm=True)
+def create_folder(path: str, cfg_ref: dict | None = None) -> ToolResult:
+    """Создаёт новую папку (включая промежуточные) по полному пути внутри выбранной папки. Существующие не трогает."""
+    app_cfg = cfg_ref or {}
+    if not app_cfg.get("tools_modify_enabled", False):
+        return ToolResult(False, "Изменение файлов выключено. Включите «Разрешить инструменты изменения файлов» в настройках.")
+    try:
+        target = _check_new_path(path, app_cfg)
+        return ToolResult(True, {"path": str(target)}, needs_confirm=True,
+                          confirm_message=f"Создать папку?\n{target}")
+    except PathDeniedError as exc:
+        return ToolResult(False, str(exc))
+    except Exception as exc:
+        return ToolResult(False, str(exc))
+
+
+MAX_BATCH_FOLDERS = 200
+
+
+@register("create_folders", needs_confirm=True)
+def create_folders(paths: list, cfg_ref: dict | None = None) -> ToolResult:
+    """Создаёт сразу несколько новых папок (список полных путей внутри выбранной папки) с одним подтверждением. Используй, когда нужно создать больше одной папки."""
+    app_cfg = cfg_ref or {}
+    if not app_cfg.get("tools_modify_enabled", False):
+        return ToolResult(False, "Изменение файлов выключено. Включите «Разрешить инструменты изменения файлов» в настройках.")
+    if not isinstance(paths, list) or not paths:
+        return ToolResult(False, "Передайте непустой список путей.")
+    if len(paths) > MAX_BATCH_FOLDERS:
+        return ToolResult(False, f"Слишком много папок за раз (больше {MAX_BATCH_FOLDERS}).")
+    targets: list[Path] = []
+    seen: set[str] = set()
+    try:
+        for raw in paths:
+            target = _check_new_path(str(raw), app_cfg)
+            key = str(target).casefold()
+            if key not in seen:
+                seen.add(key)
+                targets.append(target)
+    except PathDeniedError as exc:
+        return ToolResult(False, str(exc))
+    names = "\n".join(str(t) for t in targets[:30])
+    more = f"\n… и ещё {len(targets) - 30}" if len(targets) > 30 else ""
+    return ToolResult(True, {"paths": [str(t) for t in targets]}, needs_confirm=True,
+                      confirm_message=f"Создать папки ({len(targets)})?\n{names}{more}")
+
+
+@register("write_text_file", needs_confirm=True)
+def write_text_file(path: str, content: str, cfg_ref: dict | None = None) -> ToolResult:
+    """Создаёт НОВЫЙ текстовый файл (txt, md, csv, py и т.п.) с указанным содержимым по полному пути внутри выбранной папки. Существующий файл не перезаписывает."""
+    app_cfg = cfg_ref or {}
+    if not app_cfg.get("tools_modify_enabled", False):
+        return ToolResult(False, "Изменение файлов выключено. Включите «Разрешить инструменты изменения файлов» в настройках.")
+    if not isinstance(content, str):
+        return ToolResult(False, "content должен быть строкой")
+    if len(content) > MAX_WRITE_CHARS:
+        return ToolResult(False, f"Слишком большой текст (больше {MAX_WRITE_CHARS} символов).")
+    try:
+        target = _check_new_path(path, app_cfg)
+        preview = content if len(content) <= 400 else content[:400] + "…"
+        return ToolResult(True, {"path": str(target), "content": content}, needs_confirm=True,
+                          confirm_message=f"Создать файл?\n{target}\n\nСодержимое ({len(content)} симв.):\n{preview}")
+    except PathDeniedError as exc:
+        return ToolResult(False, str(exc))
+    except Exception as exc:
+        return ToolResult(False, str(exc))
+
+
 @register("open_path", needs_confirm=True)
 def open_path(path: str, cfg_ref: dict | None = None) -> ToolResult:
     """Открывает файл или папку в стандартном приложении Windows."""
@@ -694,6 +782,29 @@ def execute_tool(
                         pass
                 suffix = f" Откат выполнен с ошибками: {'; '.join(rollback_errors)}" if rollback_errors else " Изменения отменены."
                 return {"ok": False, "data": f"Сортировка прервана: {exc}.{suffix}"}
+        if name == "create_folders":
+            created: list[Path] = []
+            try:
+                for raw in result.data["paths"]:
+                    target = _check_new_path(raw, app_cfg)
+                    target.mkdir(parents=True)
+                    created.append(target)
+                return {"ok": True, "data": f"Создано папок: {len(created)}."}
+            except Exception as exc:
+                return {"ok": False, "data": f"Создано папок: {len(created)}; дальше ошибка: {exc}"}
+        if name in ("create_folder", "write_text_file"):
+            try:
+                # Повторная проверка после подтверждения: путь мог появиться за это время.
+                target = _check_new_path(result.data["path"], app_cfg)
+                if name == "create_folder":
+                    target.mkdir(parents=True)
+                    return {"ok": True, "data": f"Папка создана: {target}"}
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("x", encoding="utf-8", newline="") as f:
+                    f.write(result.data["content"])
+                return {"ok": True, "data": f"Файл создан: {target}"}
+            except Exception as exc:
+                return {"ok": False, "data": f"Не удалось создать: {exc}"}
         if name == "install_extension_from_library":
             try:
                 import extension_library

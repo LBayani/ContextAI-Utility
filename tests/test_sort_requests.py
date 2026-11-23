@@ -55,7 +55,7 @@ def _make_app(cfg):
     app._save_history = lambda *a, **k: None
     app.confirm_messages = []
 
-    def fake_confirm(msg, agent, timeout=120.0):
+    def fake_confirm(msg, agent, timeout=120.0, allow_all=False):
         app.confirm_messages.append(msg)
         return True  # пользователь нажал «Выполнить»
     app._ask_confirm = fake_confirm

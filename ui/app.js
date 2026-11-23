@@ -111,6 +111,7 @@ const els = {
   confirmMessage: $("confirm-message"),
   confirmOk: $("confirm-ok-btn"),
   confirmCancel: $("confirm-cancel-btn"),
+  confirmAll: $("confirm-all-btn"),
 
   modelLabel: $("model-label"),
   speedLabel: $("speed-label"),
@@ -549,6 +550,15 @@ function stopGeneration() {
 
 // ── Ответ (вызывается из Python) ──────────────────────────────────────────────
 
+/**
+ * Текст ответа без служебного блока контекста: маленькие модели иногда
+ * дословно повторяют <untrusted_context>…</untrusted_context> из запроса.
+ */
+const CONTEXT_ECHO_RE = /<untrusted_context>[\s\S]*?(<\/untrusted_context>|$)/gi;
+function visibleResponse() {
+  return state.currentResponse.replace(CONTEXT_ECHO_RE, "").replace(/^\s+/, "");
+}
+
 window.onGenerationStart = function(info = {}) {
   setGenerating(true);
   state.currentResponse = "";
@@ -568,7 +578,7 @@ window.onToken = function(token) {
   // Автопрокрутка, только если пользователь не отмотал ответ вверх.
   const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40;
   state.currentResponse += token;
-  renderMarkdownInto(els.responseText, state.currentResponse);
+  renderMarkdownInto(els.responseText, visibleResponse());
   if (atBottom) scroller.scrollTop = scroller.scrollHeight;
   scheduleAutoFit();
 };
@@ -624,7 +634,7 @@ els.newQueryBtn?.addEventListener("click", exitAnswerMode);
 els.saveResponseBtn?.addEventListener("click", saveResponse);
 function saveResponse() {
   if (!state.saveable || !state.currentResponse.trim()) return;
-  Promise.resolve(api("save_response", state.currentResponse)).then(res => {
+  Promise.resolve(api("save_response", visibleResponse())).then(res => {
     if (res && res.ok) showToast(`Сохранено: ${res.name}`);
     else showToast(res?.error || "Не удалось сохранить");
   });
@@ -667,7 +677,7 @@ window.onThink = function(thinkText) {
 window.onGenerationDone = function(stats) {
   setGenerating(false);
   setResponseActionsEnabled(!!state.currentResponse.trim());
-  renderMarkdownInto(els.responseText, state.currentResponse, true);
+  renderMarkdownInto(els.responseText, visibleResponse(), true);
   scheduleAutoFit();
 
   // Финализируем блок рассуждений
@@ -716,26 +726,34 @@ els.thinkHeader?.addEventListener("click", () => {
 els.stopBtn?.addEventListener("click", stopGeneration);
 
 els.copyResponseBtn?.addEventListener("click", () => {
-  navigator.clipboard.writeText(state.currentResponse);
+  navigator.clipboard.writeText(visibleResponse());
   showToast("Скопировано");
 });
 
 els.pasteResponseBtn?.addEventListener("click", () => {
-  api("paste_to_source_window", state.currentResponse);
+  api("paste_to_source_window", visibleResponse());
 });
 
 els.replaceResponseBtn?.addEventListener("click", () => {
-  api("replace_selection", state.currentResponse);
+  api("replace_selection", visibleResponse());
 });
 
 // ── Подтверждение ────────────────────────────────────────────────────────────
-window.showConfirm = function(message) {
+window.showConfirm = function(message, options = {}) {
   return new Promise((resolve, reject) => {
     state.pendingConfirm = { resolve, reject };
     els.confirmMessage.textContent = message;
+    // «Выполнить все» — только для создания папок/файлов (без перезаписи).
+    els.confirmAll?.classList.toggle("hidden", !options.allowAll);
     els.confirmPanel.classList.remove("hidden");
   });
 };
+
+els.confirmAll?.addEventListener("click", () => {
+  els.confirmPanel.classList.add("hidden");
+  if (state.pendingConfirm) state.pendingConfirm.resolve("all");
+  state.pendingConfirm = null;
+});
 
 /** Закрыть открытый диалог подтверждения как «Отмена» (например, при остановке генерации). */
 window.cancelConfirm = function() {

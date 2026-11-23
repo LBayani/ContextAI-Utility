@@ -334,13 +334,16 @@ class Agent:
             logger.exception("Не удалось загрузить схемы расширений")
         has_attached_images = any(bool(message.get("images")) for message in messages)
         if has_attached_images:
-            filesystem_tools = {"list_dir", "read_text_file", "file_info", "search_files", "move_file", "delete_to_recycle_bin", "open_path"}
+            filesystem_tools = {"list_dir", "read_text_file", "file_info", "search_files", "move_file",
+                                "delete_to_recycle_bin", "open_path", "create_folder", "create_folders",
+                                "write_text_file"}
             tool_schemas = [
                 schema for schema in tool_schemas
                 if schema.get("function", {}).get("name") not in filesystem_tools
             ]
         if not self.cfg.get("tools_modify_enabled", False):
-            modification_tools = {"move_file", "sort_files_by_type", "delete_to_recycle_bin"}
+            modification_tools = {"move_file", "sort_files_by_type", "delete_to_recycle_bin",
+                                  "create_folder", "create_folders", "write_text_file"}
             tool_schemas = [
                 schema for schema in tool_schemas
                 if schema.get("function", {}).get("name") not in modification_tools

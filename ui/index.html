@@ -8,7 +8,7 @@
   <meta http-equiv="Content-Security-Policy"
         content="script-src 'self' 'unsafe-eval' file: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'" />
   <title>ContextAI</title>
-  <link rel="stylesheet" href="style.css?v=2.2" />
+  <link rel="stylesheet" href="style.css?v=2.4" />
   <!-- Vendor: подгружаются локально -->
   <script src="vendor/marked.min.js"></script>
   <link rel="stylesheet" href="vendor/highlight.min.css" />
@@ -111,6 +111,7 @@
     <pre id="confirm-message" class="confirm-message"></pre>
     <div class="confirm-actions">
       <button id="confirm-ok-btn" class="btn-confirm" type="button">Выполнить</button>
+      <button id="confirm-all-btn" class="btn-cancel hidden" type="button" title="Разрешить создание папок и файлов до конца этого запроса">Выполнить все</button>
       <button id="confirm-cancel-btn" class="btn-cancel" type="button">Отмена</button>
     </div>
   </div>
@@ -139,6 +140,6 @@
 <!-- ══ ТОСТЫ ═════════════════════════════════════════════════════════════════ -->
 <div id="toast-container" class="toast-container"></div>
 
-<script src="app.js?v=2.2"></script>
+<script src="app.js?v=2.4"></script>
 </body>
 </html>

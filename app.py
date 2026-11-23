@@ -338,6 +338,10 @@ def find_folder_in_text(text: str) -> Optional[str]:
     return None
 
 
+# Инструменты, для которых доступна кнопка «Выполнить все» (только создание).
+CREATION_TOOLS = frozenset({"create_folder", "create_folders", "write_text_file"})
+
+
 def context_budget_chars(cfg: dict) -> int:
     """
     Сколько символов содержимого файлов класть в запрос: около трети окна
@@ -688,9 +692,9 @@ class JSBridge:
         if self.app.current_agent:
             self.app.current_agent.stop()
 
-    def confirm_action(self, approved: bool, confirm_id: int | None = None) -> None:
-        """Получить решение из диалога подтверждения в интерфейсе."""
-        self.app._confirm_result(bool(approved), confirm_id)
+    def confirm_action(self, approved: Any, confirm_id: int | None = None) -> None:
+        """Получить решение из диалога подтверждения: true / false / "all"."""
+        self.app._confirm_result("all" if approved == "all" else bool(approved), confirm_id)
 
     def set_deep_thinking(self, enabled: bool) -> dict:
         self.app.cfg["deep_thinking"] = bool(enabled)
@@ -1658,9 +1662,19 @@ class ContextAIApp:
             safe = json.dumps(t, ensure_ascii=False)
             self._js(f"window.onThink && window.onThink({safe})")
 
-        def confirm_cb(msg: str) -> bool:
+        # «Выполнить все»: разрешение на создание папок/файлов до конца этого
+        # запроса. Только для создания — оно ничего не перезаписывает и не удаляет.
+        approve_all_creation = {"active": False}
+
+        def confirm_cb(msg: str, allow_all: bool = False) -> bool:
             """Синхронно спрашиваем пользователя через UI и ждём ответа."""
-            return self._ask_confirm(msg, agent)
+            if allow_all and approve_all_creation["active"]:
+                return True
+            answer = self._ask_confirm(msg, agent, allow_all=allow_all)
+            if answer == "all":
+                approve_all_creation["active"] = True
+                return True
+            return bool(answer)
 
         def on_tool_call(name: str, args: dict) -> dict:
             if name.startswith(("skill_", "mcp_")):
@@ -1678,6 +1692,9 @@ class ContextAIApp:
             fn_info = tools_module._REGISTRY.get(name)
             needs_confirm = bool(fn_info and (fn_info[1] or fn_info[2]))
             tool_cfg, tool_confirm = agent_cfg, confirm_cb
+            if name in CREATION_TOOLS:
+                def tool_confirm(msg: str) -> bool:
+                    return confirm_cb(msg, allow_all=True)
             # Явная просьба пользователя (распознана из его текста, а не придумана
             # моделью) выполняется и при выключенном изменении файлов — но только
             # после подтверждения со списком всех перемещений.
@@ -1724,7 +1741,8 @@ class ContextAIApp:
             name="agent-stream",
         ).start()
 
-    def _ask_confirm(self, msg: str, agent: "agent_module.Agent", timeout: float = 120.0) -> bool:
+    def _ask_confirm(self, msg: str, agent: "agent_module.Agent", timeout: float = 120.0,
+                     allow_all: bool = False) -> bool | str:
         """Показать диалог подтверждения и дождаться ответа, остановки агента или тайм-аута."""
         with self._confirm_lock:
             self._confirm_seq += 1
@@ -1734,7 +1752,7 @@ class ContextAIApp:
         safe_msg = json.dumps(msg, ensure_ascii=False)
         try:
             self._js(
-                f"window.showConfirm({safe_msg}).then("
+                f"window.showConfirm({safe_msg}, {{allowAll: {json.dumps(bool(allow_all))}}}).then("
                 f"  r => window.pywebview.api.confirm_action(r, {confirm_id})"
                 f")"
             )
@@ -1752,20 +1770,20 @@ class ContextAIApp:
                     logger.error("Истекло время ожидания подтверждения")
                     self._js("window.cancelConfirm && window.cancelConfirm()")
                     return False
-            return bool(pending["result"])
+            return pending["result"] if pending["result"] == "all" else bool(pending["result"])
         finally:
             with self._confirm_lock:
                 if self._pending_confirm is pending:
                     self._pending_confirm = None
 
-    def _confirm_result(self, result: bool, confirm_id: int | None = None) -> None:
+    def _confirm_result(self, result: bool | str, confirm_id: int | None = None) -> None:
         """Вызывается из JS когда пользователь нажал кнопку подтверждения."""
         with self._confirm_lock:
             pending = self._pending_confirm
             # Ответ на устаревший (отменённый) диалог не должен подтвердить новый.
             if not pending or (confirm_id is not None and pending["id"] != confirm_id):
                 return
-            pending["result"] = bool(result)
+            pending["result"] = "all" if result == "all" else bool(result)
             pending["event"].set()
 
     def _build_messages(self, text: str, chips: list) -> list[dict]:
@@ -1866,9 +1884,12 @@ class ContextAIApp:
             )
             if self.cfg.get("tools_modify_enabled", False):
                 sys_prompt += (
-                    "Инструменты изменения файлов (сортировка, перемещение, удаление) включены. "
-                    "Если пользователь явно просит разложить/отсортировать файлы выбранной папки, вызови sort_files_by_type; "
-                    "не утверждай, что файлы перемещены, пока инструмент не вернёт успех."
+                    "Инструменты изменения файлов включены. "
+                    "Создать папку — create_folder(path); несколько папок — одним вызовом "
+                    "create_folders(paths=[...]); создать новый текстовый файл с содержимым — "
+                    "write_text_file(path, content); пути указывай полные, внутри выбранной папки. "
+                    "Разложить файлы по папкам — sort_files_by_type. "
+                    "Не утверждай, что файл создан или перемещён, пока инструмент не вернёт успех."
                 )
             else:
                 sys_prompt += (
