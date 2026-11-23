@@ -4,7 +4,7 @@
 ; ==============================================================================
 
 #define MyAppName "ContextAI Utility"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "2.1.0"
 #define MyAppPublisher "ContextAI Team"
 #define MyAppURL "https://github.com/ContextAI/Utility"
 #define MyAppExeName "ContextAI.exe"
