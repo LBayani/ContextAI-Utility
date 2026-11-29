@@ -4,7 +4,7 @@
 ; ==============================================================================
 
 #define MyAppName "ContextAI Utility"
-#define MyAppVersion "2.1.0"
+#define MyAppVersion "2.2.0"
 #define MyAppPublisher "ContextAI Team"
 #define MyAppURL "https://github.com/ContextAI/Utility"
 #define MyAppExeName "ContextAI.exe"
@@ -63,17 +63,17 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "autostart"; Description: "Запускать ContextAI при входе в Windows"; GroupDescription: "Автозапуск:"; Flags: unchecked
 
 [Files]
-; Главный исполняемый файл приложения
+; Главный нативный исполняемый файл приложения (Rust, без внешних DLL/_internal)
 Source: "dist\ContextAI\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-
-; Зависимости, C-расширения, DLL и runtime-библиотеки (_internal)
-Source: "dist\ContextAI\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 ; Статический веб-интерфейс (read-only)
 Source: "dist\ContextAI\ui\*"; DestDir: "{app}\ui"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 ; Встроенные базовые шаблоны скиллов (read-only)
 Source: "dist\ContextAI\skills\*"; DestDir: "{app}\skills"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+
+; Подменю для главного меню ПКМ Windows 11 (ставится из настроек программы)
+Source: "dist\ContextAI\win11_menu\*"; DestDir: "{app}\win11_menu"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 [Icons]
 ; Ярлык в меню "Пуск"

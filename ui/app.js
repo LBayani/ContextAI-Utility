@@ -135,7 +135,12 @@ function showToast(msg, duration = 4000) {
   els.toastContainer.appendChild(t);
   setTimeout(() => {
     t.classList.add("out");
-    t.addEventListener("animationend", () => t.remove());
+    if (!state.animationsEnabled) {
+      t.remove();
+      return;
+    }
+    const timer = setTimeout(() => t.remove(), 250);
+    t.addEventListener("animationend", () => { clearTimeout(timer); t.remove(); }, { once: true });
   }, duration);
 }
 
@@ -218,36 +223,10 @@ document.querySelectorAll(".window-drag-handle").forEach(handle => {
 
   handle.addEventListener("pointerdown", event => {
     if (event.button !== 0) return;
-    if (event.target.closest("button, input, select, textarea, a")) return;
+    if (event.target.closest("button, input, select, textarea, a, .chip-close")) return;
     event.preventDefault();
-    const currentDrag = {
-      pointerId: event.pointerId,
-      startPointerX: event.screenX,
-      startPointerY: event.screenY,
-      pointerX: event.screenX,
-      pointerY: event.screenY,
-      ready: false,
-    };
-    drag = currentDrag;
-    handle.setPointerCapture(event.pointerId);
-    api("get_window_position").then(position => {
-      if (drag !== currentDrag || !position) return;
-      currentDrag.windowX = position.x;
-      currentDrag.windowY = position.y;
-      currentDrag.ready = true;
-      queueMove();
-    });
+    api("start_drag");
   });
-
-  handle.addEventListener("pointermove", event => {
-    if (!drag || event.pointerId !== drag.pointerId) return;
-    drag.pointerX = event.screenX;
-    drag.pointerY = event.screenY;
-    queueMove();
-  });
-
-  handle.addEventListener("pointerup", finishDrag);
-  handle.addEventListener("pointercancel", finishDrag);
 });
 
 document.querySelectorAll(".window-tray-btn").forEach(button => {
@@ -276,39 +255,9 @@ document.querySelectorAll(".resize-grip").forEach(grip => {
   grip.addEventListener("pointerdown", event => {
     if (event.button !== 0) return;
     event.preventDefault();
-    drag = {
-      pointerId: event.pointerId,
-      x: event.screenX,
-      y: event.screenY,
-      width: window.innerWidth,
-      height: window.innerHeight,
-    };
-    grip.setPointerCapture(event.pointerId);
-    grip.classList.add("resizing");
+    api("start_resize");
   });
 
-  grip.addEventListener("pointermove", event => {
-    if (!drag || event.pointerId !== drag.pointerId) return;
-    pendingSize = {
-      width: Math.round(drag.width + event.screenX - drag.x),
-      height: Math.round(drag.height + event.screenY - drag.y),
-    };
-    if (resizeTimer === null) resizeTimer = setTimeout(flushResize, 45);
-  });
-
-  const finishResize = event => {
-    if (!drag || event.pointerId !== drag.pointerId) return;
-    drag = null;
-    grip.classList.remove("resizing");
-    if (resizeTimer !== null) {
-      clearTimeout(resizeTimer);
-      flushResize();
-    }
-    if (grip.hasPointerCapture(event.pointerId)) grip.releasePointerCapture(event.pointerId);
-  };
-
-  grip.addEventListener("pointerup", finishResize);
-  grip.addEventListener("pointercancel", finishResize);
   grip.addEventListener("keydown", event => {
     const delta = event.shiftKey ? 64 : 24;
     const changes = { ArrowRight: [delta, 0], ArrowLeft: [-delta, 0], ArrowDown: [0, delta], ArrowUp: [0, -delta] };
@@ -964,6 +913,7 @@ function renderSettings(cfg) {
   const secExplorer = section("Проводник Windows");
   secExplorer.appendChild(toggleRow("Подменю «ContextAI» в Проводнике", "context_menu_enabled", cfg,
     "ПКМ по файлам, папке или фону папки → действие выполняется сразу. Какие команды показывать — на вкладке «Команды» (флажок ПКМ)."));
+  secExplorer.appendChild(win11MenuRow());
   body.appendChild(secExplorer);
 
   // ── Параметры модели ─────────────────────────────────────────────────────
@@ -1041,6 +991,7 @@ function renderSettings(cfg) {
   });
   secBehav.appendChild(clearHistoryBtn);
 
+  secBehav.appendChild(appInfoRow());
   body.appendChild(secBehav);
 
   // ── Безопасность ─────────────────────────────────────────────────────────
@@ -1282,6 +1233,64 @@ function section(title) {
   return div;
 }
 
+/** Какая копия программы запущена: версия, дата файла и путь к exe. */
+function appInfoRow() {
+  const row = document.createElement("div");
+  row.className = "settings-desc";
+  row.style.overflowWrap = "anywhere";
+  row.style.userSelect = "text";
+  // Старый exe не знает get_app_info — это и есть признак старой копии.
+  const outdated = "Запущена старая копия программы: интерфейс новее, чем exe.";
+  api("get_app_info").then(info => {
+    if (!info || !info.exe) { row.textContent = outdated; return; }
+    const built = info.built_ms ? new Date(info.built_ms).toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" }) : "—";
+    row.textContent = `ContextAI ${info.version} · файл от ${built} · ${info.exe}`;
+  }).catch(() => { row.textContent = outdated; });
+  return row;
+}
+
+/** Подменю в главном меню Windows 11: состояние и кнопка установки/удаления. */
+function win11MenuRow() {
+  const row = document.createElement("div");
+  row.className = "settings-row hidden";
+  const info = document.createElement("div");
+  info.style.flex = "1";
+  const title = document.createElement("div");
+  title.style.fontSize = "13px";
+  title.textContent = "Главное меню Windows 11";
+  const desc = document.createElement("div");
+  desc.className = "settings-desc";
+  info.append(title, desc);
+  let installed = false;
+  const button = btnSm("", "", () => {
+    const install = !installed;
+    button.disabled = true;
+    desc.textContent = "Подтвердите запрос администратора Windows…";
+    api("win11_menu_action", install).catch(() => refresh());
+  });
+  row.append(info, button);
+
+  function refresh() {
+    return api("win11_menu_status").then(status => {
+      if (!status || !status.supported) return;
+      installed = !!status.installed;
+      row.classList.remove("hidden");
+      button.textContent = installed ? "Удалить" : "Установить";
+      button.disabled = !!status.busy || !status.available;
+      desc.textContent = !status.available
+        ? "Нет файлов меню. Соберите программу через build.bat."
+        : status.busy
+          ? "Подтвердите запрос администратора Windows…"
+          : installed
+            ? "Установлено: «ContextAI ▸» на первом уровне меню ПКМ. Команды с флажком «ПКМ» обновляются сразу."
+            : "Показывать «ContextAI ▸» сразу, без «Показать дополнительные параметры». Windows попросит разрешение администратора, чтобы доверять сертификату ContextAI.";
+    }).catch(() => {});
+  }
+  window.onWin11MenuChanged = refresh;
+  refresh();
+  return row;
+}
+
 function toggleRow(label, key, cfg, desc) {
   const row = document.createElement("div");
   row.className = "settings-row";
@@ -1515,12 +1524,10 @@ window.addEventListener("pywebviewready", () => {
     els.screenshotBtn.classList.toggle("active", state.seeWindow);
     window.applyAnimationPreference(!!s.animations);
     applyTheme(s.theme || "system");
-    // Не блокируем переключатель, пока возможности модели не определены.
-    if (s.capabilities && s.capabilities.thinking === false) {
-      els.thinkToggleBtn.disabled = true;
-      els.thinkToggleBtn.title = "Модель не поддерживает рассуждение";
-      els.thinkToggleBtn.style.opacity = "0.4";
-    }
+    // Всегда оставляем кнопку глубокого рассуждения активной для переключения пользователем
+    els.thinkToggleBtn.disabled = false;
+    els.thinkToggleBtn.style.opacity = "";
+    els.thinkToggleBtn.title = "Глубокое рассуждение (медленнее)";
     // Быстрые команды
     renderQuickCommands(s.quick_commands);
     // Показываем нужный экран
@@ -1552,15 +1559,9 @@ window.refreshSettings = function() {
 };
 
 window.updateModelCapabilities = function(capabilities) {
-  const unsupported = capabilities?.thinking === false;
-  els.thinkToggleBtn.disabled = unsupported;
-  els.thinkToggleBtn.title = unsupported ? "Эта модель не поддерживает рассуждение" : "Переключить быстрый ответ / глубокое рассуждение";
-  els.thinkToggleBtn.style.opacity = unsupported ? "0.4" : "";
-  if (unsupported && state.deepThinking) {
-    state.deepThinking = false;
-    els.thinkToggleBtn.classList.remove("active");
-    api("set_deep_thinking", false);
-  }
+  els.thinkToggleBtn.disabled = false;
+  els.thinkToggleBtn.style.opacity = "";
+  els.thinkToggleBtn.title = "Переключить быстрый ответ / глубокое рассуждение";
 };
 
 // Fallback если pywebview не поднялся (прямое открытие в браузере)

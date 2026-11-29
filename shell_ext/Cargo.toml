@@ -1,0 +1,39 @@
+[package]
+name = "contextai_shell"
+version = "1.0.0"
+edition = "2021"
+description = "Подменю ContextAI в главном меню ПКМ Windows 11 (IExplorerCommand)"
+
+# Отдельный пакет: DLL не тянет зависимости основной программы.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Заглушка для поля Executable в манифесте пакета; сама по себе ничего не делает.
+[[bin]]
+name = "contextai_menu_host"
+path = "src/host.rs"
+
+[dependencies]
+serde_json = "1.0"
+windows-core = "0.58"
+windows = { version = "0.58", features = [
+    "implement",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

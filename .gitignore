@@ -27,3 +27,11 @@ data/config.json
 data/config.tmp
 data/show_window.flag
 data/skills/
+
+# Rust: артефакты сборки (Cargo.lock коммитим — это приложение)
+/target/
+/win11_menu/contextai_shell.dll
+/win11_menu/contextai_menu_host.exe
+
+# Данные программы: конфиг, логи с текстом запросов, профиль WebView2
+/data/
